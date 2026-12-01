@@ -1,13 +1,21 @@
 //! Registry for the available skills in a Carisa runtime.
 //!
-//! The manager keeps both platform and domain skills in a single in-memory
-//! index so they can be loaded, catalogued, and injected consistently.
-//! [`SkillPrompt`] holds the final rendered prompt payload used by the runtime.
+//! The manager renders the prompts the runtime injects and lists the remaining
+//! skills in the catalog. [`SkillPrompt`] holds the final rendered payload.
+//!
+//! Production only renders the `always_load` platform skills and one catalog
+//! line per remaining skill: a rendered skill body duplicates the definition
+//! the platform already owns, so it is produced on demand instead of kept. The
+//! indexed form exists only for tests, which exercise `load` until the loop
+//! wires skill loading in. When that lands the index moves to the runtime.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{DomainSkill, LoadSkillError, PlatformSkill};
+#[cfg(test)]
+use crate::LoadSkillError;
+use crate::{DomainSkill, PlatformSkill};
 
 /// A resolved prompt payload ready to be injected into an agent context.
 ///
@@ -27,6 +35,10 @@ impl SkillPrompt {
     self.full.to_string()
   }
 
+  pub(crate) fn as_str(&self) -> &str {
+    &self.full
+  }
+
   /// Returns `true` when this skill should be auto-loaded into the session.
   pub const fn always_load(&self) -> bool {
     self.always_load
@@ -35,11 +47,15 @@ impl SkillPrompt {
 
 /// Registry of all skills available to an agent session.
 ///
-/// The manager is constructed once, keeps a compact in-memory index keyed by
-/// skill id, and exposes a read-only API for bootstrap and catalog prompts.
+/// The manager is constructed once and exposes a read-only API for bootstrap
+/// and catalog prompts.
 #[derive(Debug)]
-struct SkillManager {
-  /// All loaded skills indexed by their unique identifier.
+pub(crate) struct SkillManager {
+  /// Rendered skills indexed by their unique identifier.
+  ///
+  /// Test-only: production renders a skill body only when it is injected, so
+  /// keeping this map would store a second copy of every definition.
+  #[cfg(test)]
   skills: HashMap<String, SkillPrompt>,
   /// Skills that are always loaded without user request.
   bootstrap: Vec<SkillPrompt>,
@@ -47,56 +63,49 @@ struct SkillManager {
   catalog: Option<SkillPrompt>,
 }
 
-#[expect(dead_code)]
 impl SkillManager {
   /// Builds a manager from platform and domain skill definitions.
-  fn new(platform: Vec<PlatformSkill>, domain: Vec<DomainSkill>) -> Self {
-    let mut skills =
-      HashMap::with_capacity(platform.len().saturating_add(domain.len()));
+  ///
+  /// The definitions are borrowed: the manager only renders the prompts it
+  /// keeps, so callers do not have to clone their skill lists.
+  pub(crate) fn new(
+    platform: &[PlatformSkill],
+    domain: &[DomainSkill],
+  ) -> Self {
     let mut bootstrap = Vec::with_capacity(platform.len());
     let mut catalog_lines =
       Vec::with_capacity(platform.len().saturating_add(domain.len()));
 
-    for p in platform {
-      let full: Arc<str> = Arc::from(format!(
-        "<skill id=\"{}\" title=\"{}\" version=\"{}\">\n{}\n</skill>",
-        p.id(),
-        p.title(),
-        p.version(),
-        p.instructions()
-      ));
-      let always = p.always_load();
-
-      if always {
+    for skill in platform {
+      if skill.always_load() {
         bootstrap.push(SkillPrompt {
-          full: Arc::clone(&full),
+          full: Arc::from(render_skill(
+            skill.id(),
+            skill.title(),
+            skill.version(),
+            skill.instructions(),
+          )),
           always_load: true,
         });
       } else {
-        catalog_lines.push(format!("- id: {} — {}", p.id(), p.description()));
+        catalog_lines.push(format!(
+          "- id: {} — {}",
+          skill.id(),
+          skill.description()
+        ));
       }
-
-      skills.entry(p.id().to_owned()).or_insert(SkillPrompt {
-        full,
-        always_load: always,
-      });
     }
 
-    for d in domain {
-      let full: Arc<str> = Arc::from(format!(
-        "<skill id=\"{}\" title=\"{}\" version=\"{}\">\n{}\n</skill>",
-        d.id(),
-        d.title(),
-        d.version(),
-        d.instructions()
+    for skill in domain {
+      catalog_lines.push(format!(
+        "- id: {} — {}",
+        skill.id(),
+        skill.description()
       ));
-      catalog_lines.push(format!("- id: {} — {}", d.id(), d.description()));
-
-      skills.entry(d.id().to_owned()).or_insert(SkillPrompt {
-        full,
-        always_load: false,
-      });
     }
+
+    #[cfg(test)]
+    let skills = index_skills(platform, domain);
 
     let catalog = if catalog_lines.is_empty() {
       None
@@ -113,6 +122,7 @@ impl SkillManager {
     };
 
     Self {
+      #[cfg(test)]
       skills,
       bootstrap,
       catalog,
@@ -120,21 +130,25 @@ impl SkillManager {
   }
 
   /// Returns the prompt slice that is loaded into every agent session.
-  fn bootstrap_prompts(&self) -> &[SkillPrompt] {
+  pub(crate) fn bootstrap_prompts(&self) -> &[SkillPrompt] {
     &self.bootstrap
   }
 
   /// Returns the optional catalog prompt, if the manager has additional skills.
-  fn catalog_prompt(&self) -> Option<SkillPrompt> {
+  pub(crate) fn catalog_prompt(&self) -> Option<SkillPrompt> {
     self.catalog.clone()
   }
 
   /// Loads a skill definition by its unique identifier.
   ///
+  /// Test-only until the workflow loop exposes `load_skill`; the runtime
+  /// renders a skill body when it is injected instead of keeping an index.
+  ///
   /// # Errors
   ///
   /// Returns [`LoadSkillError`] when the requested skill id does not exist in the
   /// registry.
+  #[cfg(test)]
   fn load(&self, id: &str) -> Result<SkillPrompt, LoadSkillError> {
     self
       .skills
@@ -144,10 +158,66 @@ impl SkillManager {
   }
 }
 
+/// Builds the rendered skill index used by `load`.
+///
+/// Platform definitions win over domain ones, and the first definition of a
+/// duplicated id wins, matching the precedence the catalog documents.
+#[cfg(test)]
+fn index_skills(
+  platform: &[PlatformSkill],
+  domain: &[DomainSkill],
+) -> HashMap<String, SkillPrompt> {
+  let mut skills =
+    HashMap::with_capacity(platform.len().saturating_add(domain.len()));
+
+  for skill in platform {
+    skills
+      .entry(skill.id().to_owned())
+      .or_insert_with(|| SkillPrompt {
+        full: Arc::from(render_skill(
+          skill.id(),
+          skill.title(),
+          skill.version(),
+          skill.instructions(),
+        )),
+        always_load: skill.always_load(),
+      });
+  }
+
+  for skill in domain {
+    skills
+      .entry(skill.id().to_owned())
+      .or_insert_with(|| SkillPrompt {
+        full: Arc::from(render_skill(
+          skill.id(),
+          skill.title(),
+          skill.version(),
+          skill.instructions(),
+        )),
+        always_load: false,
+      });
+  }
+
+  skills
+}
+
 impl Default for SkillManager {
   fn default() -> Self {
-    Self::new(vec![], vec![])
+    Self::new(&[], &[])
   }
+}
+
+/// Renders the prompt payload injected for one skill.
+fn render_skill(
+  id: &str,
+  title: &str,
+  version: &str,
+  instructions: &str,
+) -> String {
+  format!(
+    "<skill id=\"{id}\" title=\"{title}\" version=\"{version}\">\n\
+     {instructions}\n</skill>"
+  )
 }
 
 #[cfg(test)]
@@ -177,7 +247,7 @@ mod tests {
       .build()
       .expect("normal platform skill");
 
-    let manager = SkillManager::new(vec![ps_always, ps_normal], vec![]);
+    let manager = SkillManager::new(&[ps_always, ps_normal], &[]);
     let catalog = manager
       .catalog_prompt()
       .expect("catalog prompt")
@@ -217,7 +287,7 @@ mod tests {
       .build()
       .expect("domain skill c");
 
-    let manager = SkillManager::new(vec![], vec![a, b, c]);
+    let manager = SkillManager::new(&[], &[a, b, c]);
     let catalog = manager
       .catalog_prompt()
       .expect("catalog prompt")
@@ -230,7 +300,7 @@ mod tests {
 
   #[test]
   fn empty_catalog_when_no_skills() {
-    let manager = SkillManager::new(vec![], vec![]);
+    let manager = SkillManager::new(&[], &[]);
     assert!(manager.catalog_prompt().is_none());
   }
 
@@ -245,7 +315,7 @@ mod tests {
       .build()
       .expect("domain skill");
 
-    let manager = SkillManager::new(vec![], vec![skill]);
+    let manager = SkillManager::new(&[], &[skill]);
 
     let instructions = manager.load("guide").unwrap().into_owned();
     assert!(instructions.contains("Do X then Y"));
@@ -262,7 +332,7 @@ mod tests {
       .build()
       .expect("domain skill");
 
-    let manager = SkillManager::new(vec![], vec![skill]);
+    let manager = SkillManager::new(&[], &[skill]);
 
     let result = manager.load("no-existe");
     assert!(result.is_err());
@@ -296,7 +366,7 @@ mod tests {
       .build()
       .expect("second platform skill");
 
-    let manager = SkillManager::new(vec![ps1, ps2], vec![]);
+    let manager = SkillManager::new(&[ps1, ps2], &[]);
 
     let loaded = manager.load("dup").unwrap().into_owned();
     assert!(loaded.contains("primero"));
@@ -324,7 +394,7 @@ mod tests {
       .build()
       .expect("second domain skill");
 
-    let manager = SkillManager::new(vec![], vec![ds1, ds2]);
+    let manager = SkillManager::new(&[], &[ds1, ds2]);
 
     let loaded = manager.load("dup").unwrap().into_owned();
     assert!(loaded.contains("first"));
@@ -353,7 +423,7 @@ mod tests {
       .build()
       .expect("domain skill");
 
-    let manager = SkillManager::new(vec![ps], vec![ds]);
+    let manager = SkillManager::new(&[ps], &[ds]);
 
     let loaded = manager.load("shared").unwrap().into_owned();
     assert!(loaded.contains("platform"));
@@ -363,7 +433,7 @@ mod tests {
 
   #[test]
   fn empty_vectors_produce_empty_manager() {
-    let manager = SkillManager::new(vec![], vec![]);
+    let manager = SkillManager::new(&[], &[]);
 
     assert!(manager.catalog_prompt().is_none());
     assert!(manager.load("anything").is_err());
@@ -400,7 +470,7 @@ mod tests {
       .build()
       .expect("domain skill");
 
-    let manager = SkillManager::new(vec![ps_always, ps_normal], vec![ds]);
+    let manager = SkillManager::new(&[ps_always, ps_normal], &[ds]);
     let catalog = manager
       .catalog_prompt()
       .expect("catalog prompt")
@@ -424,7 +494,7 @@ mod tests {
       .build()
       .expect("domain skill");
 
-    let manager = SkillManager::new(vec![], vec![skill]);
+    let manager = SkillManager::new(&[], &[skill]);
     let shared = Arc::new(manager);
 
     let instructions = shared.load("x").unwrap().into_owned();

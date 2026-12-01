@@ -4,8 +4,10 @@
 //!
 //! Session history is stored in **per-session partitions**. Each partition is
 //! a Redis hash whose fields are message ids (ULIDs) and whose values are
-//! zstd-compressed JSON payloads. The hash acts as both index and data, so a
-//! read needs no separate index lookup.
+//! zstd-compressed JSON payloads. Each payload is a [`LogMessage`] holding one
+//! rig [`Message`] verbatim, provider items included, so a history read back
+//! can be sent to the same model unchanged. The hash acts as both index and
+//! data, so a read needs no separate index lookup.
 //!
 //! A condensation message closes the current partition and opens a new one
 //! whose first entry is that condensation. This keeps the active context
@@ -26,25 +28,29 @@
 //! meta:{agent_id}:{session_id}                       JSON SessionMeta
 //! ```
 //!
-//! Partitions are numbered from `0` (`INITIAL_PARTITION`).
+//! Partition `0` (`INITIAL_PARTITION`) holds the optional preamble. Conversation
+//! messages start in partition `1`; condensations advance the active
+//! conversation partition.
 //!
 //! # Write path (`append`)
 //!
-//! `append` reads the partition pointer (defaulting to `0`) and writes every
-//! message with `HSET` into the active partition, inside one atomic pipeline.
-//! A condensation increments the pointer with `INCR` first, so the message
-//! lands in the freshly opened partition. If the pointer does not exist yet,
-//! it is initialized to `0` in the same pipeline.
+//! `append` reads the partition pointer (defaulting to `1`) and writes every
+//! conversation message with `HSETNX` into the active partition, inside one
+//! atomic pipeline. Existing message ids are left unchanged. A preamble is
+//! written only if its id is absent from partition `0`. A condensation advances
+//! the pointer and writes its message only if the message id is absent from the
+//! newly opened partition. Missing or legacy pointers below `1` are normalized
+//! to `1` in the same pipeline.
 //!
 //! `append` is expected to receive few messages per call, so messages are
 //! compressed one by one.
 //!
 //! # Read path (`history`)
 //!
-//! `history` resolves the active partition with `GET` and then reads the whole
-//! partition with a single `HGETALL`. Since `HGETALL` does not guarantee field
-//! order, decoded messages are sorted by their ULID id, whose lexicographic
-//! order matches creation order.
+//! `history` resolves the active conversation partition with `GET`, never
+//! reading partition `0`, and then reads it with a single `HGETALL`. Since
+//! `HGETALL` does not guarantee field order, decoded messages are sorted by
+//! their ULID id, whose lexicographic order matches creation order.
 //!
 //! # Compression and the blocking pool
 //!
@@ -60,16 +66,24 @@
 //! `redis_test::MockRedisConnection`; production uses
 //! `redis::aio::ConnectionManager`.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use redis::{AsyncCommands, Client, aio::ConnectionManager};
+use rig_core::completion::Message;
 
 use crate::session::{
-  LogError, LogMessage, LogMessageKind, MessageId, SessionMeta,
-  StoredLogMessage,
+  Etiqueta, LogError, LogMessage, MessageId, SessionMeta, StoredLogMessage,
   storage::{LogStorage, SessionMetaStore},
 };
+
+impl From<redis::RedisError> for LogError {
+  fn from(error: redis::RedisError) -> Self {
+    Self::Storage {
+      source: Box::new(error),
+    }
+  }
+}
 
 const SESSION_KEY_PREFIX: &str = "session";
 const META_KEY_PREFIX: &str = "meta";
@@ -78,6 +92,14 @@ const CURRENT_PARTITION_KEY_SUFFIX: &str = "current_partition";
 
 /// Number of the first partition created for a session.
 const INITIAL_PARTITION: i64 = 0;
+const FIRST_CONVERSATION_PARTITION: i64 = INITIAL_PARTITION + 1;
+
+const INSERT_CONDENSATION_IF_ID_ABSENT: &str = concat!(
+  "if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then ",
+  "redis.call('INCR', KEYS[2]); ",
+  "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) ",
+  "return 1 else return 0 end",
+);
 
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 const DEFAULT_COMPRESS_BLOCKING_THRESHOLD: usize = 8 * 1024;
@@ -250,19 +272,16 @@ where
     session_id: &str,
     messages: Vec<LogMessage>,
   ) -> Result<Vec<MessageId>, LogError> {
-    let ids = messages.iter().map(|message| message.id.clone()).collect();
     if messages.is_empty() {
-      return Ok(ids);
+      return Ok(Vec::new());
     }
 
-    let mut encoded: Vec<(String, Vec<u8>, bool)> =
+    let mut encoded: Vec<(MessageId, Vec<u8>, Etiqueta)> =
       Vec::with_capacity(messages.len());
-    for message in &messages {
-      let id = message.id.clone();
-      let is_condensation =
-        matches!(&message.kind, LogMessageKind::Condensation { .. });
-      let payload = self.encode_message_sized(message).await?;
-      encoded.push((id, payload, is_condensation));
+    for message in messages {
+      let payload = self.encode_message_sized(&message).await?;
+      let etiqueta = message.etiqueta;
+      encoded.push((message.id, payload, etiqueta));
     }
 
     let mut connection = self.connection.clone();
@@ -272,32 +291,52 @@ where
       .arg(&pointer_key)
       .query_async(&mut connection)
       .await?;
-    let needs_pointer_init = current.is_none();
-    let mut partition = current.unwrap_or(INITIAL_PARTITION);
+    let mut partition = current
+      .unwrap_or(FIRST_CONVERSATION_PARTITION)
+      .max(FIRST_CONVERSATION_PARTITION);
+    let needs_pointer_init =
+      current.is_none_or(|value| value < FIRST_CONVERSATION_PARTITION);
+    let initial_partition_key =
+      partition_key(agent_id, session_id, INITIAL_PARTITION);
 
     let mut pipeline = redis::pipe();
     pipeline.atomic();
     if needs_pointer_init {
-      pipeline.set(&pointer_key, INITIAL_PARTITION);
+      pipeline.set(&pointer_key, partition);
     }
-    for (id, payload, is_condensation) in &encoded {
-      if *is_condensation {
-        pipeline.incr(&pointer_key, 1);
-        partition = partition.saturating_add(1);
+    for (id, payload, etiqueta) in &encoded {
+      match etiqueta {
+        Etiqueta::Preamble => {
+          pipeline.hset_nx(&initial_partition_key, id, payload);
+        }
+        Etiqueta::Condensation => {
+          partition = partition.saturating_add(1);
+          let part_key = partition_key(agent_id, session_id, partition);
+          pipeline
+            .cmd("EVAL")
+            .arg(INSERT_CONDENSATION_IF_ID_ABSENT)
+            .arg(2)
+            .arg(&part_key)
+            .arg(&pointer_key)
+            .arg(id)
+            .arg(payload);
+        }
+        Etiqueta::None => {
+          let part_key = partition_key(agent_id, session_id, partition);
+          pipeline.hset_nx(&part_key, id, payload);
+        }
       }
-      let part_key = partition_key(agent_id, session_id, partition);
-      pipeline.hset(&part_key, id, payload);
     }
     pipeline.query_async::<()>(&mut connection).await?;
 
-    Ok(ids)
+    Ok(encoded.into_iter().map(|(id, _, _)| id).collect())
   }
 
   async fn history(
     &self,
     agent_id: &str,
     session_id: &str,
-  ) -> Result<Vec<LogMessage>, LogError> {
+  ) -> Result<Vec<Message>, LogError> {
     let mut connection = self.connection.clone();
     let pointer_key = current_partition_key(agent_id, session_id);
 
@@ -305,8 +344,10 @@ where
       .arg(&pointer_key)
       .query_async(&mut connection)
       .await?;
-    let part_key =
-      partition_key(agent_id, session_id, current.unwrap_or(INITIAL_PARTITION));
+    let partition = current
+      .unwrap_or(FIRST_CONVERSATION_PARTITION)
+      .max(FIRST_CONVERSATION_PARTITION);
+    let part_key = partition_key(agent_id, session_id, partition);
 
     let entries: HashMap<String, Vec<u8>> = redis::cmd("HGETALL")
       .arg(&part_key)
@@ -327,9 +368,14 @@ where
     // `HGETALL` does not guarantee a field order, so restore the
     // chronological order explicitly. Message ids are ULIDs, whose
     // lexicographic order matches their creation order.
-    messages.sort_by_key(|message| message.id.clone());
+    messages.sort_by(|left, right| left.id.cmp(&right.id));
 
-    Ok(messages)
+    Ok(
+      messages
+        .into_iter()
+        .map(|log| Arc::unwrap_or_clone(log.message))
+        .collect(),
+    )
   }
 
   async fn drain_next_batch(
@@ -345,7 +391,7 @@ where
       .arg(&pointer_key)
       .query_async(&mut connection)
       .await?;
-    let last_partition = current.unwrap_or(INITIAL_PARTITION);
+    let last_partition = current.unwrap_or(FIRST_CONVERSATION_PARTITION);
 
     let requested_partition = i64::try_from(batch_index)
       .map_err(|_| LogError::InvalidBatchIndex { batch_index })?;
@@ -367,7 +413,7 @@ where
       .into_iter()
       .map(|(id, payload)| StoredLogMessage { id, payload })
       .collect();
-    messages.sort_by_key(|message| message.id.clone());
+    messages.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(Some((batch_index.saturating_add(1), messages)))
   }
 
@@ -387,7 +433,7 @@ where
     let mut pipeline = redis::pipe();
     pipeline.atomic();
     pipeline.del(&pointer_key);
-    for partition in 0..=current.unwrap_or(INITIAL_PARTITION) {
+    for partition in 0..=current.unwrap_or(FIRST_CONVERSATION_PARTITION) {
       pipeline.del(partition_key(agent_id, session_id, partition));
     }
     pipeline.query_async::<()>(&mut connection).await?;
@@ -507,16 +553,15 @@ mod tests {
   }
 
   fn sample_message(id: &str, agent_id: &str, session_id: &str) -> LogMessage {
-    LogMessage {
-      id: id.to_owned(),
-      agent_id: agent_id.to_owned(),
-      agent_nickname: "Agent Smith".to_owned(),
-      session_id: session_id.to_owned(),
-      timestamp: 1_700_000_000_000,
-      kind: LogMessageKind::User {
-        content: "hello".to_owned(),
-      },
-    }
+    LogMessage::with_id(
+      id,
+      agent_id,
+      "Agent Smith",
+      session_id,
+      1_700_000_000_000,
+      Etiqueta::None,
+      Message::user("hello"),
+    )
   }
 
   fn sample_condensation(
@@ -524,13 +569,15 @@ mod tests {
     agent_id: &str,
     session_id: &str,
   ) -> LogMessage {
-    LogMessage {
-      kind: LogMessageKind::Condensation {
-        summary: "condensed history".to_owned(),
-        model_used: None,
-      },
-      ..sample_message(id, agent_id, session_id)
-    }
+    LogMessage::with_id(
+      id,
+      agent_id,
+      "Agent Smith",
+      session_id,
+      1_700_000_000_000,
+      Etiqueta::Condensation,
+      Message::user("condensed history"),
+    )
   }
 
   #[tokio::test]
@@ -544,12 +591,13 @@ mod tests {
     let payload = compress(&json, DEFAULT_ZSTD_LEVEL).unwrap();
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
 
     let expected_pipeline = redis::pipe()
       .atomic()
-      .set(&pointer_key, INITIAL_PARTITION)
-      .hset(&part_key, &message.id, &payload)
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&part_key, &message.id, &payload)
       .clone();
 
     let mock = MockRedisConnection::new(vec![
@@ -572,6 +620,104 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn append_duplicate_message_uses_hsetnx_and_returns_existing_id() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let message =
+      sample_message("01J000000000000000000004", agent_id, session_id);
+
+    let json = serde_json::to_vec(&message).unwrap();
+    let payload = compress(&json, DEFAULT_ZSTD_LEVEL).unwrap();
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
+
+    let expected_pipeline = redis::pipe()
+      .atomic()
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&part_key, &message.id, &payload)
+      .clone();
+
+    let mock = MockRedisConnection::new(vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::with_values(
+        expected_pipeline,
+        Ok(vec![Value::Array(vec![Value::Okay, Value::Int(0)])]),
+      ),
+    ])
+    .assert_all_commands_consumed();
+
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let ids = storage
+      .append(agent_id, session_id, vec![message.clone()])
+      .await
+      .expect("duplicate append should do no write");
+
+    assert_eq!(ids, vec![message.id]);
+  }
+
+  #[tokio::test]
+  async fn append_keeps_a_single_preamble_in_the_initial_partition() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let preamble = LogMessage::with_id(
+      "01J000000000000000000010",
+      agent_id,
+      "Agent Smith",
+      session_id,
+      1_700_000_000_000,
+      Etiqueta::Preamble,
+      Message::system("system prompt"),
+    );
+    let user = sample_message("01J000000000000000000011", agent_id, session_id);
+    let messages = vec![preamble.clone(), user.clone()];
+
+    let preamble_payload =
+      compress(&serde_json::to_vec(&preamble).unwrap(), DEFAULT_ZSTD_LEVEL)
+        .unwrap();
+    let user_payload =
+      compress(&serde_json::to_vec(&user).unwrap(), DEFAULT_ZSTD_LEVEL)
+        .unwrap();
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let initial_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+    let conversation_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
+
+    let expected_pipeline = redis::pipe()
+      .atomic()
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&initial_key, &preamble.id, &preamble_payload)
+      .hset_nx(&conversation_key, &user.id, &user_payload)
+      .clone();
+
+    let commands = vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::with_values(
+        expected_pipeline,
+        Ok(vec![Value::Array(vec![
+          Value::Okay,
+          Value::Int(1),
+          Value::Int(1),
+        ])]),
+      ),
+    ];
+
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let expected_ids: Vec<MessageId> =
+      messages.iter().map(|message| message.id.clone()).collect();
+
+    let ids = storage
+      .append(agent_id, session_id, messages)
+      .await
+      .expect("append should handle a preamble and an existing partition");
+
+    assert_eq!(ids, expected_ids);
+  }
+
+  #[tokio::test]
   async fn append_condensation_increments_pointer_and_opens_new_partition() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
@@ -586,8 +732,13 @@ mod tests {
 
     let expected_pipeline = redis::pipe()
       .atomic()
-      .incr(&pointer_key, 1)
-      .hset(&part_key, &message.id, &payload)
+      .cmd("EVAL")
+      .arg(INSERT_CONDENSATION_IF_ID_ABSENT)
+      .arg(2)
+      .arg(&part_key)
+      .arg(&pointer_key)
+      .arg(&message.id)
+      .arg(&payload)
       .clone();
 
     let mock = MockRedisConnection::new(vec![
@@ -610,7 +761,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn append_condensation_without_pointer_opens_partition_one() {
+  async fn append_condensation_without_pointer_opens_partition_two() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let message =
@@ -620,13 +771,18 @@ mod tests {
     let payload = compress(&json, DEFAULT_ZSTD_LEVEL).unwrap();
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part_key = partition_key(agent_id, session_id, 1);
+    let part_key = partition_key(agent_id, session_id, 2);
 
     let expected_pipeline = redis::pipe()
       .atomic()
-      .set(&pointer_key, INITIAL_PARTITION)
-      .incr(&pointer_key, 1)
-      .hset(&part_key, &message.id, &payload)
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .cmd("EVAL")
+      .arg(INSERT_CONDENSATION_IF_ID_ABSENT)
+      .arg(2)
+      .arg(&part_key)
+      .arg(&pointer_key)
+      .arg(&message.id)
+      .arg(&payload)
       .clone();
 
     let mock = MockRedisConnection::new(vec![
@@ -669,15 +825,21 @@ mod tests {
       compress(&serde_json::to_vec(&m3).unwrap(), DEFAULT_ZSTD_LEVEL).unwrap();
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part0 = partition_key(agent_id, session_id, 0);
     let part1 = partition_key(agent_id, session_id, 1);
+    let part2 = partition_key(agent_id, session_id, 2);
 
     let expected_pipeline = redis::pipe()
       .atomic()
-      .hset(&part0, &m1.id, &payload1)
-      .incr(&pointer_key, 1)
-      .hset(&part1, &m2.id, &payload2)
-      .hset(&part1, &m3.id, &payload3)
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&part1, &m1.id, &payload1)
+      .cmd("EVAL")
+      .arg(INSERT_CONDENSATION_IF_ID_ABSENT)
+      .arg(2)
+      .arg(&part2)
+      .arg(&pointer_key)
+      .arg(&m2.id)
+      .arg(&payload2)
+      .hset_nx(&part2, &m3.id, &payload3)
       .clone();
 
     let mock = MockRedisConnection::new(vec![
@@ -685,6 +847,7 @@ mod tests {
       MockCmd::with_values(
         expected_pipeline,
         Ok(vec![Value::Array(vec![
+          Value::Int(1),
           Value::Int(1),
           Value::Int(1),
           Value::Int(1),
@@ -715,12 +878,15 @@ mod tests {
     let session_id = "sess-1";
     // Long text pushes serialized JSON above a deliberately tiny
     // threshold, forcing the spawn_blocking path.
-    let message = LogMessage {
-      kind: LogMessageKind::User {
-        content: "x".repeat(200),
-      },
-      ..sample_message("01J000000000000000000002", agent_id, session_id)
-    };
+    let message = LogMessage::with_id(
+      "01J000000000000000000002",
+      agent_id,
+      "Agent Smith",
+      session_id,
+      1_700_000_000_000,
+      Etiqueta::None,
+      Message::user("x".repeat(200)),
+    );
 
     let json = serde_json::to_vec(&message).unwrap();
     assert!(
@@ -730,12 +896,13 @@ mod tests {
     let payload = compress(&json, DEFAULT_ZSTD_LEVEL).unwrap();
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
 
     let expected_pipeline = redis::pipe()
       .atomic()
-      .set(&pointer_key, INITIAL_PARTITION)
-      .hset(&part_key, &message.id, &payload)
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&part_key, &message.id, &payload)
       .clone();
 
     let mock = MockRedisConnection::new(vec![
@@ -758,10 +925,8 @@ mod tests {
     assert_eq!(ids, vec![message.id]);
   }
 
-  // --- history -----------------------------------------------------
-
   #[tokio::test]
-  async fn history_reads_active_partition_ordered_by_id() {
+  async fn history_reads_from_partition_one_not_the_initial_partition() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let m1 = sample_message("01J000000000000000000001", agent_id, session_id);
@@ -778,7 +943,7 @@ mod tests {
     // Entries are returned out of order on purpose to prove `history`
     // restores chronological order from the ULID ids.
     let mock = MockRedisConnection::new(vec![
-      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(1_i64)),
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(0_i64)),
       MockCmd::new(
         redis::cmd("HGETALL").arg(&part_key),
         Ok(Value::Map(vec![
@@ -803,8 +968,11 @@ mod tests {
       .expect("history should succeed");
 
     assert_eq!(
-      serde_json::to_value(history).unwrap(),
-      serde_json::to_value(vec![m1, m2]).unwrap()
+      history,
+      vec![
+        Arc::unwrap_or_clone(m1.message),
+        Arc::unwrap_or_clone(m2.message),
+      ]
     );
   }
 
@@ -814,7 +982,8 @@ mod tests {
     let session_id = "sess-1";
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
 
     let mock = MockRedisConnection::new(vec![
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
@@ -832,7 +1001,7 @@ mod tests {
       .await
       .expect("history should succeed");
 
-    assert!(history.is_empty());
+    assert_eq!(history, Vec::new());
   }
 
   #[tokio::test]
@@ -848,7 +1017,8 @@ mod tests {
       compress(&serde_json::to_vec(&m2).unwrap(), DEFAULT_ZSTD_LEVEL).unwrap();
 
     let pointer_key = current_partition_key(agent_id, session_id);
-    let part_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
 
     let mock = MockRedisConnection::new(vec![
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
@@ -878,12 +1048,13 @@ mod tests {
       .expect("history should succeed even via spawn_blocking");
 
     assert_eq!(
-      serde_json::to_value(history).unwrap(),
-      serde_json::to_value(vec![m1, m2]).unwrap()
+      history,
+      vec![
+        Arc::unwrap_or_clone(m1.message),
+        Arc::unwrap_or_clone(m2.message),
+      ]
     );
   }
-
-  // --- delete_session --------------------------------------------------
 
   #[tokio::test]
   async fn drain_reads_every_partition_in_order() {
@@ -1004,7 +1175,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn delete_session_without_pointer_deletes_initial_partition() {
+  async fn delete_session_without_pointer_deletes_initial_partitions() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
 
@@ -1013,13 +1184,22 @@ mod tests {
       .atomic()
       .del(&pointer_key)
       .del(partition_key(agent_id, session_id, INITIAL_PARTITION))
+      .del(partition_key(
+        agent_id,
+        session_id,
+        FIRST_CONVERSATION_PARTITION,
+      ))
       .clone();
 
     let mock = MockRedisConnection::new(vec![
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
       MockCmd::with_values(
         expected_pipeline,
-        Ok(vec![Value::Array(vec![Value::Int(1), Value::Int(1)])]),
+        Ok(vec![Value::Array(vec![
+          Value::Int(1),
+          Value::Int(1),
+          Value::Int(1),
+        ])]),
       ),
     ])
     .assert_all_commands_consumed();
@@ -1036,14 +1216,7 @@ mod tests {
 
   #[tokio::test]
   async fn put_meta_stores_serialized_json_under_meta_key() {
-    let meta = SessionMeta {
-      agent_id: "agent-1".to_owned(),
-      agent_nickname: "Agent Smith".to_owned(),
-      session_id: "sess-1".to_owned(),
-      created_at: 1_700_000_000_000,
-      closed_at: None,
-      workflow_id: None,
-    };
+    let meta = SessionMeta::new("agent-1", "Agent Smith", "sess-1");
     let serialized = serde_json::to_string(&meta).unwrap();
     let key = meta_key(&meta.agent_id, &meta.session_id);
 

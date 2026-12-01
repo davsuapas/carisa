@@ -5,23 +5,31 @@ use std::collections::HashMap;
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
 
-use crate::{DomainSkill, PlatformSkill, agent::config::Generation};
+use crate::{
+  DomainSkill, PlatformSkill, agent::config::Generation, identity::AgentId,
+};
 
-/// Model configuration selected for an agent.
+/// Model selection and per-agent generation overrides.
+///
+/// The identifier names a model the platform configures. The overrides are
+/// laid over that model's [`Generation`] field by field: a field left unset
+/// is inherited, and `additional_params` is merged by key with the agent
+/// winning. Both default to empty, so `{"id": "gpt-4o"}` inherits
+/// everything.
 #[derive(Builder, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[builder(pattern = "owned")]
 #[non_exhaustive]
 pub struct AgentModel {
   /// Model identifier.
   id: String,
-  /// Generation options specific to this model selection.
+  /// Generation options this selection overrides.
   #[serde(default)]
-  #[builder(default, setter(into, strip_option))]
-  generation: Option<Generation>,
-  /// Additional parameters specific to this model selection.
+  #[builder(default)]
+  generation: Generation,
+  /// Additional parameters this selection overrides.
   #[serde(default)]
-  #[builder(default, setter(into, strip_option))]
-  additional_params: Option<HashMap<String, serde_json::Value>>,
+  #[builder(default)]
+  additional_params: HashMap<String, serde_json::Value>,
 }
 
 impl AgentModel {
@@ -29,8 +37,8 @@ impl AgentModel {
   pub fn new(id: impl Into<String>) -> Self {
     Self {
       id: id.into(),
-      generation: None,
-      additional_params: None,
+      generation: Generation::default(),
+      additional_params: HashMap::new(),
     }
   }
 
@@ -39,16 +47,14 @@ impl AgentModel {
     &self.id
   }
 
-  /// Returns the optional generation configuration.
-  pub const fn generation(&self) -> Option<&Generation> {
-    self.generation.as_ref()
+  /// Returns the generation overrides.
+  pub const fn generation(&self) -> &Generation {
+    &self.generation
   }
 
-  /// Returns the additional parameters.
-  pub const fn additional_params(
-    &self,
-  ) -> Option<&HashMap<String, serde_json::Value>> {
-    self.additional_params.as_ref()
+  /// Returns the additional parameter overrides.
+  pub const fn additional_params(&self) -> &HashMap<String, serde_json::Value> {
+    &self.additional_params
   }
 }
 
@@ -65,8 +71,17 @@ impl From<&str> for AgentModel {
 }
 
 /// Initial builder state.
-#[derive(Builder, Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// The `id` is the stable identity used to address the agent in a Temporal
+/// workflow and to resolve its runtime on any worker node. The `nickname` is
+/// only a display label and defaults to the `id`.
+#[derive(Builder, Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
+  /// Stable agent identifier.
+  id: AgentId,
+  /// Optional display name; falls back to the identifier.
+  #[builder(default, setter(into, strip_option))]
+  nickname: Option<String>,
   /// Instructions for the agent.
   instructions: String,
   /// Domain skills for the agent.
@@ -81,6 +96,16 @@ pub struct Agent {
 }
 
 impl Agent {
+  /// Returns the stable agent identifier.
+  pub fn id(&self) -> &str {
+    &self.id
+  }
+
+  /// Returns the display name, falling back to the identifier.
+  pub fn nickname(&self) -> &str {
+    self.nickname.as_deref().unwrap_or(&self.id)
+  }
+
   /// Returns the instructions for the agent.
   pub fn instructions(&self) -> &str {
     &self.instructions
@@ -134,6 +159,7 @@ mod tests {
   fn build_domain_only_runtime() {
     let domain = make_domain("d1");
     let agent = AgentBuilder::default()
+      .id("agent".to_owned())
       .domain_skills(vec![domain.clone()])
       .instructions("Instrucciones".to_owned())
       .build()
@@ -150,6 +176,7 @@ mod tests {
     let platform_2 = make_platform("p2");
 
     let agent = AgentBuilder::default()
+      .id("agent".to_owned())
       .instructions("Platform runtime instructions".to_owned())
       .platform_skills(vec![platform_1, platform_2])
       .build()
@@ -164,6 +191,7 @@ mod tests {
     let second = make_domain("d2");
 
     let agent = AgentBuilder::default()
+      .id("agent".to_owned())
       .instructions("Replacement instructions".to_owned())
       .domain_skills(vec![first])
       .domain_skills(vec![second.clone()])
@@ -179,6 +207,7 @@ mod tests {
     let second = make_platform("p2");
 
     let agent = AgentBuilder::default()
+      .id("agent".to_owned())
       .instructions("Platform replacement instructions".to_owned())
       .platform_skills(vec![first])
       .platform_skills(vec![second.clone()])
@@ -192,34 +221,72 @@ mod tests {
   fn model_accepts_identifier_and_optional_overrides() {
     let mut additional_params = HashMap::new();
     additional_params.insert("reasoning_effort".to_owned(), "high".into());
+    let generation = crate::agent::config::GenerationBuilder::default()
+      .temperature(0.4)
+      .build()
+      .expect("no required fields");
     let model = AgentModelBuilder::default()
       .id("model-id".to_owned())
-      .generation(Generation::default())
+      .generation(generation.clone())
       .additional_params(additional_params.clone())
       .build()
       .expect("model identifier provided");
     let agent = AgentBuilder::default()
+      .id("agent".to_owned())
       .instructions("Instructions".to_owned())
       .model(model)
       .build()
       .expect("instructions provided");
+    let selected = agent.model().expect("the agent selects a model");
 
-    assert_eq!(agent.model.as_ref().unwrap().id, "model-id");
-    assert_eq!(
-      agent.model.unwrap().additional_params,
-      Some(additional_params)
-    );
+    assert_eq!(selected.id(), "model-id");
+    assert_eq!(selected.generation(), &generation);
+    assert_eq!(selected.additional_params(), &additional_params);
   }
 
   #[test]
-  fn model_overrides_are_optional_when_building_and_deserializing() {
+  fn id_is_required() {
+    let error = AgentBuilder::default()
+      .instructions("Instructions".to_owned())
+      .build()
+      .err();
+
+    assert!(error.is_some(), "an agent without an id must not build");
+  }
+
+  #[test]
+  fn nickname_defaults_to_the_id() {
+    let agent = AgentBuilder::default()
+      .id("agent-a".to_owned())
+      .instructions("Instructions".to_owned())
+      .build()
+      .expect("id and instructions provided");
+
+    assert_eq!(agent.id(), "agent-a");
+    assert_eq!(agent.nickname(), "agent-a");
+  }
+
+  #[test]
+  fn nickname_is_preserved_when_present() {
+    let agent = AgentBuilder::default()
+      .id("agent-a".to_owned())
+      .nickname("Agent A")
+      .instructions("Instructions".to_owned())
+      .build()
+      .expect("id and instructions provided");
+
+    assert_eq!(agent.nickname(), "Agent A");
+  }
+
+  #[test]
+  fn model_overrides_default_to_empty_when_omitted() {
     let built_model = AgentModelBuilder::default()
       .id("model-id".to_owned())
       .build()
       .expect("model identifier is sufficient");
 
-    assert!(built_model.generation.is_none());
-    assert!(built_model.additional_params.is_none());
+    assert_eq!(built_model.generation, Generation::default());
+    assert!(built_model.additional_params.is_empty());
 
     let model: AgentModel = serde_json::from_value(serde_json::json!({
       "id": "model-id"
@@ -227,7 +294,25 @@ mod tests {
     .expect("model identifier is sufficient");
 
     assert_eq!(model.id, "model-id");
-    assert!(model.generation.is_none());
-    assert!(model.additional_params.is_none());
+    assert_eq!(model.generation, Generation::default());
+    assert!(model.additional_params.is_empty());
+  }
+
+  #[test]
+  fn model_inherits_every_field_it_leaves_unset() {
+    let model: AgentModel = serde_json::from_value(serde_json::json!({
+      "id": "model-id",
+      "generation": { "temperature": 0.1 },
+      "additional_params": { "reasoning_effort": "max" }
+    }))
+    .expect("the overrides are valid");
+
+    assert_eq!(model.generation().temperature(), Some(0.1));
+    assert_eq!(model.generation().max_tokens(), None);
+    assert_eq!(model.generation().top_p(), None);
+    assert_eq!(
+      model.additional_params().get("reasoning_effort"),
+      Some(&serde_json::json!("max"))
+    );
   }
 }

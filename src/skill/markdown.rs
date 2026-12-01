@@ -3,37 +3,38 @@
 //! Skills defined in markdown are expected to provide YAML frontmatter with the
 //! core metadata and a body containing the instructions. The parser validates
 //! the required fields and rejects empty instruction bodies.
+//!
+//! Field scanning borrows each line instead of formatting a prefix per line, so
+//! the only allocations are the returned strings.
 
 use crate::DomainSkillBuilder;
 use crate::skill::error::MarkdownSkillError;
 use crate::skill::types::DomainSkill;
 
+/// YAML boolean spellings the parser rejects as string fields.
+const YAML_BOOLEANS: [&str; 6] = ["true", "false", "yes", "no", "on", "off"];
+
 /// Best-effort extraction of a scalar YAML field for error context.
 ///
 /// This is NOT a YAML parser. It simply scans lines for
 /// `{field}: value` patterns.
-#[expect(clippy::arithmetic_side_effects)]
 fn quick_extract_field(yaml: &str, field: &str) -> Option<String> {
   for line in yaml.lines() {
-    let trimmed = line.trim();
-    let prefix = format!("{field}:");
-    if let Some(rest) = trimmed.strip_prefix(&prefix) {
-      let value = rest.trim();
-      if value.is_empty() {
-        return None;
-      }
-      if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_owned());
-      }
-      if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_owned());
-      }
-      let without_comment = value.split('#').next().unwrap_or(value).trim();
-      if without_comment.is_empty() {
-        return None;
-      }
-      return Some(without_comment.to_owned());
+    let Some(rest) = field_value(line, field) else {
+      continue;
+    };
+    let value = rest.trim();
+    if value.is_empty() {
+      return None;
     }
+    if let Some(unquoted) = unquote(value) {
+      return Some(unquoted.to_owned());
+    }
+    let without_comment = value.split('#').next().unwrap_or(value).trim();
+    if without_comment.is_empty() {
+      return None;
+    }
+    return Some(without_comment.to_owned());
   }
   None
 }
@@ -84,48 +85,31 @@ fn split_frontmatter(
 ///
 /// Returns `None` if the field is absent, empty, or is a non-string YAML
 /// type (number, boolean, null).
-#[expect(clippy::arithmetic_side_effects)]
 fn extract_field(yaml: &str, field: &str) -> Option<String> {
   for line in yaml.lines() {
-    let trimmed = line.trim();
-    let prefix = format!("{field}:");
-    if let Some(rest) = trimmed.strip_prefix(&prefix) {
-      let value = rest.trim();
-      if value.is_empty() {
-        return None;
-      }
-      // Double-quoted string
-      if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_owned());
-      }
-      // Single-quoted string
-      if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-        return Some(value[1..value.len() - 1].to_owned());
-      }
-      // YAML boolean
-      if matches!(
-        value.to_lowercase().as_str(),
-        "true" | "false" | "yes" | "no" | "on" | "off"
-      ) {
-        return None;
-      }
-      // YAML null
-      if matches!(value.to_lowercase().as_str(), "~" | "null") {
-        return None;
-      }
-      // YAML number
-      if field != "version"
-        && (value.parse::<i64>().is_ok() || value.parse::<f64>().is_ok())
-      {
-        return None;
-      }
-      // Inline comment
-      let without_comment = value.split('#').next().unwrap_or(value).trim();
-      if without_comment.is_empty() {
-        return None;
-      }
-      return Some(without_comment.to_owned());
+    let Some(rest) = field_value(line, field) else {
+      continue;
+    };
+    let value = rest.trim();
+    if value.is_empty() {
+      return None;
     }
+    if let Some(unquoted) = unquote(value) {
+      return Some(unquoted.to_owned());
+    }
+    if is_yaml_boolean(value) || is_yaml_null(value) {
+      return None;
+    }
+    if field != "version"
+      && (value.parse::<i64>().is_ok() || value.parse::<f64>().is_ok())
+    {
+      return None;
+    }
+    let without_comment = value.split('#').next().unwrap_or(value).trim();
+    if without_comment.is_empty() {
+      return None;
+    }
+    return Some(without_comment.to_owned());
   }
   None
 }
@@ -233,6 +217,45 @@ impl DomainSkill {
 
     Ok(skill)
   }
+}
+
+/// Returns the raw value of `field` from one frontmatter line.
+///
+/// The field name must be followed by `:`, so a field that is a prefix of
+/// another one (`title` and `title_extra`) does not match. The value is
+/// borrowed: the scan runs once per line, so it allocates nothing.
+fn field_value<'a>(line: &'a str, field: &str) -> Option<&'a str> {
+  line
+    .trim()
+    .strip_prefix(field)
+    .and_then(|rest| rest.strip_prefix(':'))
+}
+
+/// Strips one matching pair of surrounding quotes from `value`.
+fn unquote(value: &str) -> Option<&str> {
+  value
+    .strip_prefix('"')
+    .and_then(|inner| inner.strip_suffix('"'))
+    .or_else(|| {
+      value
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+    })
+}
+
+/// Whether `value` is one of YAML's boolean spellings.
+///
+/// The comparison is ASCII case-insensitive: the keywords are ASCII, so no
+/// Unicode lowercasing is needed and nothing is allocated.
+fn is_yaml_boolean(value: &str) -> bool {
+  YAML_BOOLEANS
+    .iter()
+    .any(|keyword| value.eq_ignore_ascii_case(keyword))
+}
+
+/// Whether `value` is YAML's null spelling.
+fn is_yaml_null(value: &str) -> bool {
+  value == "~" || value.eq_ignore_ascii_case("null")
 }
 
 #[cfg(test)]
