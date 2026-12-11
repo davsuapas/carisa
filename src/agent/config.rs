@@ -65,6 +65,7 @@ use super::secret::Secret;
 /// sets. Unset fields fall through to the provider's default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Generation {
   /// Sampling temperature.
@@ -153,6 +154,7 @@ impl Generation {
 /// format, because that is the only family whose configuration carries one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CallerIdentity {
   /// Value of the gateway's `originator` header.
@@ -189,7 +191,7 @@ impl CallerIdentity {
 /// or a timeout applies everywhere without repeating it per provider.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Transport {
   /// Total time allowed for one request, in milliseconds.
@@ -241,16 +243,23 @@ impl Transport {
   }
 }
 
-/// Retry policy details used when a provider call fails.
+/// HTTP retry policy applied inside one provider attempt.
+///
+/// The transport re-sends only transient failures: transport errors and the
+/// statuses 408, 425, 429, 500, 502, 503, and 504. The delay doubles from
+/// `backoff_ms` and is capped at 30 s, and a `Retry-After` header in seconds
+/// is honored. Temporal still retries the activity itself; set `max_retries`
+/// to zero to disable this layer, which avoids duplicating a POST the provider
+/// may already have processed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Retries {
-  /// Total retry count.
+  /// HTTP retries per attempt; zero disables the HTTP layer.
   #[builder(default = "3")]
   max_retries: u32,
-  /// Initial backoff delay in milliseconds.
+  /// Initial exponential backoff in milliseconds, capped at 30 s.
   #[builder(default = "500")]
   backoff_ms: u64,
 }
@@ -284,6 +293,7 @@ impl Retries {
 /// TLS configuration for provider connections.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Tls {
   /// Whether insecure TLS certificates are accepted.
@@ -314,6 +324,7 @@ impl Tls {
 /// Default runtime settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Defaults {
   /// Default model chosen when an agent does not specify one.
@@ -341,6 +352,7 @@ impl Defaults {
 /// A model definition for a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Model {
   /// Model identifier.
@@ -402,6 +414,7 @@ impl Model {
 /// `headers` are added on top of [`Transport::default_headers`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Provider {
   /// Stable identifier for the provider.
@@ -418,7 +431,7 @@ pub struct Provider {
   #[builder(default)]
   #[serde(default)]
   headers: HashMap<String, String>,
-  /// Retry policy.
+  /// Retry policy of this provider's HTTP requests.
   #[builder(default)]
   #[serde(default)]
   retries: Retries,
@@ -483,6 +496,8 @@ impl Provider {
 
 #[cfg(test)]
 mod tests {
+  use rstest::rstest;
+
   use super::*;
 
   #[test]
@@ -595,5 +610,40 @@ mod tests {
       base.additional_params().get("reasoning_effort"),
       Some(&serde_json::json!("high"))
     );
+  }
+
+  type Rejects = fn(serde_json::Value) -> bool;
+
+  fn rejects<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> bool {
+    serde_json::from_value::<T>(json).is_err()
+  }
+
+  #[rstest]
+  #[case::generation("generation", serde_json::json!({"bogus": 1}), rejects::<Generation>)]
+  #[case::transport("transport", serde_json::json!({"bogus": 1}), rejects::<Transport>)]
+  #[case::tls("tls", serde_json::json!({"bogus": 1}), rejects::<Tls>)]
+  #[case::defaults("defaults", serde_json::json!({"bogus": 1}), rejects::<Defaults>)]
+  #[case::model(
+    "model",
+    serde_json::json!({"id": "m", "provider": "p", "bogus": 1}),
+    rejects::<Model>
+  )]
+  #[case::provider(
+    "provider",
+    serde_json::json!({"name": "p", "kind": "openai", "bogus": 1}),
+    rejects::<Provider>
+  )]
+  #[case::retries("retries", serde_json::json!({"bogus": 1}), rejects::<Retries>)]
+  #[case::caller_identity(
+    "caller_identity",
+    serde_json::json!({"originator": "x", "bogus": 1}),
+    rejects::<CallerIdentity>
+  )]
+  fn unknown_fields_are_rejected(
+    #[case] name: &str,
+    #[case] json: serde_json::Value,
+    #[case] parse: Rejects,
+  ) {
+    assert!(parse(json), "{name} accepted an unknown field");
   }
 }

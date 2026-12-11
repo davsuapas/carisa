@@ -76,7 +76,6 @@ impl AgentPlatform {
   /// [`PlatformError::Invalid`] when the agent names a model that is not
   /// configured, when no default model exists and the agent names none, or
   /// when the model's provider is not configured.
-  #[cfg_attr(not(test), expect(dead_code))]
   pub(super) fn resolve(
     &self,
     agent: &Agent,

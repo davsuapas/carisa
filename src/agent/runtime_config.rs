@@ -4,13 +4,19 @@
 //!
 //! - [`WorkerConfig`]: what a platform's worker needs to poll (task queue and
 //!   workflow cache).
-//! - [`WorkflowConfig`]: how the client starts a workflow (timeouts and
-//!   identifier conflict policy).
-//! - [`ActivitiesConfig`]: Temporal scheduling attributes for each activity.
+//! - [`WorkflowConfig`]: how the client starts a workflow (timeouts, iteration
+//!   limit, and identifier conflict policy).
+//! - [`ActivitiesConfig`]: Temporal scheduling attributes for each activity
+//!   and the platform-wide retry defaults.
 //!
 //! The distinction matters. Temporal records the scheduling attributes in the
 //! workflow's Event History because the server needs them to retry the
 //! activity, so they travel in the workflow input.
+//!
+//! Retry settings are **overrides**: every field is optional and a missing one
+//! is inherited from the platform default in [`ActivitiesConfig`], then from
+//! `ResolvedRetry::default`. Resolution happens in the workflow through
+//! `resolve_retry`, once per activity, so published input stays declarative.
 //!
 //! Each [`AgentPlatform`](super::AgentPlatform) configures one task queue.
 //! Its [`super::Worker`] polls that queue, and a [`super::WorkerSet`] requires
@@ -20,8 +26,15 @@
 //! [`AgentPlatformBuilder`](crate::agent::AgentPlatformBuilder) through the
 //! `runtime` setter or the `agent_runtime` section of the JSON file.
 
+#![expect(
+  clippy::option_option,
+  reason = "the three states of `maximum_interval_ms` are inherit (absent), \
+            remove the cap (null), and set it (number); a foreign enum would \
+            not deserialize from the JSON contract"
+)]
+
 use derive_builder::Builder;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::error::PlatformError;
 
@@ -33,8 +46,14 @@ const DEFAULT_MAX_CACHED_WORKFLOWS: usize = 1_000;
 const DEFAULT_TASK_TIMEOUT_MS: u64 = 10_000;
 /// Default run timeout.
 const DEFAULT_RUN_TIMEOUT_MS: u64 = 86_400_000;
-/// Default timeout for one preamble activity attempt.
+/// Default maximum number of LLM turns in one workflow.
+pub(super) const DEFAULT_MAX_TURNS: u32 = 16;
+/// Default timeout for one activity attempt.
 const DEFAULT_START_TO_CLOSE_TIMEOUT_MS: u64 = 30_000;
+/// Default timeout for one completion attempt.
+const DEFAULT_LLM_START_TO_CLOSE_TIMEOUT_MS: u64 = 600_000;
+/// Default heartbeat interval for the completion activity.
+const DEFAULT_LLM_HEARTBEAT_TIMEOUT_MS: u64 = 60_000;
 /// Default number of activity attempts.
 const DEFAULT_MAXIMUM_ATTEMPTS: u32 = 5;
 /// Default first retry interval.
@@ -82,7 +101,9 @@ impl AgentRuntimeConfig {
   /// # Errors
   ///
   /// [`PlatformError::Invalid`] for an empty task queue, a non-positive
-  /// timeout, an out-of-range retry interval, or a retry count below one.
+  /// timeout, a zero iteration limit, a zero heartbeat, a heartbeat that is
+  /// not below the completion start-to-close timeout, an out-of-range retry
+  /// interval, or a retry count below one.
   pub(crate) fn validate(&self) -> Result<(), PlatformError> {
     if self.worker.task_queue.trim().is_empty() {
       return Err(PlatformError::invalid(
@@ -104,55 +125,136 @@ impl AgentRuntimeConfig {
       self.workflow.execution_timeout_ms,
     )?;
 
-    let schedule = &self.activities.preamble.schedule;
-    let path = "agent_runtime.activities.preamble.schedule";
-    if schedule.start_to_close_timeout_ms == 0 {
+    if self.workflow.max_turns == 0 {
       return Err(PlatformError::invalid(
-        format!("{path}.start_to_close_timeout_ms"),
+        "agent_runtime.workflow.max_turns",
         "must be greater than zero",
-      ));
-    }
-    if let Some(total) = schedule.schedule_to_close_timeout_ms
-      && total < schedule.start_to_close_timeout_ms
-    {
-      return Err(PlatformError::invalid(
-        format!("{path}.schedule_to_close_timeout_ms"),
-        "must be at least the start-to-close timeout",
       ));
     }
 
-    let retry = &schedule.retry;
-    let retry_path = format!("{path}.retry");
-    if retry.maximum_attempts == 0 {
+    let platform_retry = &self.activities.default_retry;
+    validate_schedule(
+      "agent_runtime.activities.preamble.schedule",
+      &self.activities.preamble.schedule,
+      platform_retry,
+    )?;
+    validate_schedule(
+      "agent_runtime.activities.llm.schedule",
+      &self.activities.llm.schedule,
+      platform_retry,
+    )?;
+
+    if self.activities.llm.heartbeat_timeout_ms == 0 {
       return Err(PlatformError::invalid(
-        format!("{retry_path}.maximum_attempts"),
-        "must be at least 1",
-      ));
-    }
-    if retry.initial_interval_ms == 0 {
-      return Err(PlatformError::invalid(
-        format!("{retry_path}.initial_interval_ms"),
+        "agent_runtime.activities.llm.heartbeat_timeout_ms",
         "must be greater than zero",
       ));
     }
-    if !retry.backoff_coefficient.is_finite() || retry.backoff_coefficient < 1.0
+    if self.activities.llm.heartbeat_timeout_ms
+      >= self.activities.llm.schedule.start_to_close_timeout_ms
     {
       return Err(PlatformError::invalid(
-        format!("{retry_path}.backoff_coefficient"),
-        "must be finite and at least 1.0",
-      ));
-    }
-    if let Some(maximum) = retry.maximum_interval_ms
-      && maximum < retry.initial_interval_ms
-    {
-      return Err(PlatformError::invalid(
-        format!("{retry_path}.maximum_interval_ms"),
-        "must be at least the initial interval",
+        "agent_runtime.activities.llm.heartbeat_timeout_ms",
+        "must be less than the start-to-close timeout",
       ));
     }
 
     Ok(())
   }
+}
+
+/// Validates one activity schedule and the retry it resolves to.
+fn validate_schedule(
+  path: &str,
+  schedule: &ActivitySchedule,
+  platform_retry: &RetryConfig,
+) -> Result<(), PlatformError> {
+  let start_to_close = schedule.start_to_close_timeout_ms;
+  if start_to_close == 0 {
+    return Err(PlatformError::invalid(
+      format!("{path}.start_to_close_timeout_ms"),
+      "must be greater than zero",
+    ));
+  }
+  if let Some(total) = schedule.schedule_to_close_timeout_ms
+    && total < start_to_close
+  {
+    return Err(PlatformError::invalid(
+      format!("{path}.schedule_to_close_timeout_ms"),
+      "must be at least the start-to-close timeout",
+    ));
+  }
+
+  let retry_path = format!("{path}.retry");
+  validate_retry_overrides(&retry_path, &schedule.retry)?;
+  validate_resolved_retry(
+    &retry_path,
+    &resolve_retry(&schedule.retry, platform_retry),
+  )
+}
+
+/// Validates the fields an activity states explicitly.
+fn validate_retry_overrides(
+  path: &str,
+  retry: &RetryConfig,
+) -> Result<(), PlatformError> {
+  if retry.maximum_attempts == Some(0) {
+    return Err(PlatformError::invalid(
+      format!("{path}.maximum_attempts"),
+      "must be at least 1",
+    ));
+  }
+  if retry.initial_interval_ms == Some(0) {
+    return Err(PlatformError::invalid(
+      format!("{path}.initial_interval_ms"),
+      "must be greater than zero",
+    ));
+  }
+  if let Some(coefficient) = retry.backoff_coefficient
+    && (!coefficient.is_finite() || coefficient < 1.0)
+  {
+    return Err(PlatformError::invalid(
+      format!("{path}.backoff_coefficient"),
+      "must be finite and at least 1.0",
+    ));
+  }
+
+  Ok(())
+}
+
+/// Validates the concrete retry an activity finally uses.
+fn validate_resolved_retry(
+  path: &str,
+  retry: &ResolvedRetry,
+) -> Result<(), PlatformError> {
+  if retry.maximum_attempts < 1 {
+    return Err(PlatformError::invalid(
+      format!("{path}.maximum_attempts"),
+      "must be at least 1",
+    ));
+  }
+  if retry.initial_interval_ms == 0 {
+    return Err(PlatformError::invalid(
+      format!("{path}.initial_interval_ms"),
+      "must be greater than zero",
+    ));
+  }
+  if !retry.backoff_coefficient.is_finite() || retry.backoff_coefficient < 1.0 {
+    return Err(PlatformError::invalid(
+      format!("{path}.backoff_coefficient"),
+      "must be finite and at least 1.0",
+    ));
+  }
+  if let Some(maximum) = retry.maximum_interval_ms
+    && maximum < retry.initial_interval_ms
+  {
+    return Err(PlatformError::invalid(
+      format!("{path}.maximum_interval_ms"),
+      "must be at least the initial interval",
+    ));
+  }
+
+  Ok(())
 }
 
 /// Settings the worker needs to poll the task queue.
@@ -207,6 +309,13 @@ pub struct WorkflowConfig {
   /// Timeout for the whole execution, if any.
   #[builder(default)]
   execution_timeout_ms: Option<u64>,
+  /// Maximum number of completion calls in one workflow run.
+  ///
+  /// Reserved for the conversation and signal phase: without tools a workflow
+  /// consumes exactly one turn, so this limit is not reached today.
+  #[builder(default = "DEFAULT_MAX_TURNS")]
+  #[serde(alias = "max_iterations")]
+  max_turns: u32,
   /// How to resolve an identifier that a running workflow already uses.
   #[builder(default)]
   id_conflict_policy: IdConflictPolicy,
@@ -218,6 +327,7 @@ impl Default for WorkflowConfig {
       task_timeout_ms: Some(DEFAULT_TASK_TIMEOUT_MS),
       run_timeout_ms: Some(DEFAULT_RUN_TIMEOUT_MS),
       execution_timeout_ms: None,
+      max_turns: DEFAULT_MAX_TURNS,
       id_conflict_policy: IdConflictPolicy::default(),
     }
   }
@@ -237,6 +347,17 @@ impl WorkflowConfig {
   /// Returns the execution timeout.
   pub const fn execution_timeout_ms(&self) -> Option<u64> {
     self.execution_timeout_ms
+  }
+
+  /// Returns the maximum number of completion calls per workflow run.
+  ///
+  /// An agent can override it through [`Agent::max_turns`]. The value is
+  /// reserved for the conversation and signal phase: a workflow today consumes
+  /// exactly one turn, so it is not reached without tools.
+  ///
+  /// [`Agent::max_turns`]: crate::agent::Agent::max_turns
+  pub const fn max_turns(&self) -> u32 {
+    self.max_turns
   }
 
   /// Returns the identifier conflict policy.
@@ -271,12 +392,31 @@ pub struct ActivitiesConfig {
   /// Settings for the preamble activity.
   #[builder(default)]
   preamble: PreambleSettings,
+  /// Settings for the completion activity.
+  #[builder(default)]
+  llm: LlmSettings,
+  /// Retry values inherited by every activity that leaves them unset.
+  ///
+  /// The default has every field unset, so activities fall back to
+  /// `ResolvedRetry::default()`.
+  #[builder(default)]
+  default_retry: RetryConfig,
 }
 
 impl ActivitiesConfig {
   /// Returns the preamble activity settings.
   pub const fn preamble(&self) -> &PreambleSettings {
     &self.preamble
+  }
+
+  /// Returns the completion activity settings.
+  pub const fn llm(&self) -> &LlmSettings {
+    &self.llm
+  }
+
+  /// Returns the platform-wide retry overrides.
+  pub const fn default_retry(&self) -> &RetryConfig {
+    &self.default_retry
   }
 }
 
@@ -298,6 +438,41 @@ impl PreambleSettings {
   }
 }
 
+/// Temporal scheduling attributes for the completion activity.
+#[derive(Builder, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[builder(pattern = "owned", derive(Clone, Debug))]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct LlmSettings {
+  /// Temporal scheduling attributes recorded in the Event History.
+  #[builder(default = "ActivitySchedule::llm_default()")]
+  schedule: ActivitySchedule,
+  /// Interval after which a silent attempt is considered stalled.
+  #[builder(default = "DEFAULT_LLM_HEARTBEAT_TIMEOUT_MS")]
+  heartbeat_timeout_ms: u64,
+}
+
+impl Default for LlmSettings {
+  fn default() -> Self {
+    Self {
+      schedule: ActivitySchedule::llm_default(),
+      heartbeat_timeout_ms: DEFAULT_LLM_HEARTBEAT_TIMEOUT_MS,
+    }
+  }
+}
+
+impl LlmSettings {
+  /// Returns the scheduling attributes.
+  pub const fn schedule(&self) -> &ActivitySchedule {
+    &self.schedule
+  }
+
+  /// Returns the heartbeat timeout in milliseconds.
+  pub const fn heartbeat_timeout_ms(&self) -> u64 {
+    self.heartbeat_timeout_ms
+  }
+}
+
 /// Temporal scheduling attributes for one activity.
 #[derive(Builder, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[builder(pattern = "owned", derive(Clone, Debug))]
@@ -310,7 +485,8 @@ pub struct ActivitySchedule {
   /// Maximum duration including retries, if any.
   #[builder(default)]
   schedule_to_close_timeout_ms: Option<u64>,
-  /// Retry policy.
+  /// Retry overrides for this activity; unset fields inherit the platform
+  /// default and then the type default.
   #[builder(default)]
   retry: RetryConfig,
 }
@@ -326,6 +502,18 @@ impl Default for ActivitySchedule {
 }
 
 impl ActivitySchedule {
+  /// Scheduling attributes for one completion attempt.
+  ///
+  /// Completion calls take much longer than the preamble, so the LLM default
+  /// is 10 minutes instead of 30 seconds.
+  pub(crate) fn llm_default() -> Self {
+    Self {
+      start_to_close_timeout_ms: DEFAULT_LLM_START_TO_CLOSE_TIMEOUT_MS,
+      schedule_to_close_timeout_ms: None,
+      retry: RetryConfig::default(),
+    }
+  }
+
   /// Returns the start-to-close timeout.
   pub const fn start_to_close_timeout_ms(&self) -> u64 {
     self.start_to_close_timeout_ms
@@ -336,33 +524,104 @@ impl ActivitySchedule {
     self.schedule_to_close_timeout_ms
   }
 
-  /// Returns the retry policy.
+  /// Returns the retry overrides.
   pub const fn retry(&self) -> &RetryConfig {
     &self.retry
   }
 }
 
-/// Retry policy for an activity.
-#[derive(Builder, Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Retry overrides for an activity.
+///
+/// Every field is optional and means "inherit" when absent. The effective
+/// policy is produced by `resolve_retry`, which merges the activity's
+/// overrides over the platform defaults and then over
+/// `ResolvedRetry::default()`.
+///
+/// In JSON, omitting `maximum_interval_ms` inherits it, `null` removes the
+/// cap, and a number sets it:
+///
+/// ```json
+/// { "maximum_attempts": 3, "maximum_interval_ms": null }
+/// ```
+#[derive(Builder, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[builder(pattern = "owned", derive(Clone, Debug))]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RetryConfig {
   /// Maximum number of attempts, including the first one.
-  #[builder(default = "DEFAULT_MAXIMUM_ATTEMPTS")]
-  maximum_attempts: u32,
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  maximum_attempts: Option<u32>,
   /// Backoff before the first retry.
-  #[builder(default = "DEFAULT_INITIAL_INTERVAL_MS")]
-  initial_interval_ms: u64,
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  initial_interval_ms: Option<u64>,
   /// Multiplier applied to each retry interval.
-  #[builder(default = "DEFAULT_BACKOFF_COEFFICIENT")]
-  backoff_coefficient: f64,
-  /// Maximum backoff interval, if any.
-  #[builder(default = "Some(DEFAULT_MAXIMUM_INTERVAL_MS)")]
-  maximum_interval_ms: Option<u64>,
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  backoff_coefficient: Option<f64>,
+  /// Maximum backoff interval: `Some(None)` removes it, `None` inherits.
+  #[builder(default, setter(strip_option))]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "deserialize_optional_interval"
+  )]
+  maximum_interval_ms: Option<Option<u64>>,
 }
 
-impl Default for RetryConfig {
+impl RetryConfig {
+  /// Returns the maximum number of attempts, when overridden.
+  pub const fn maximum_attempts(&self) -> Option<u32> {
+    self.maximum_attempts
+  }
+
+  /// Returns the first retry interval, when overridden.
+  pub const fn initial_interval_ms(&self) -> Option<u64> {
+    self.initial_interval_ms
+  }
+
+  /// Returns the backoff multiplier, when overridden.
+  pub const fn backoff_coefficient(&self) -> Option<f64> {
+    self.backoff_coefficient
+  }
+
+  /// Returns the maximum retry interval override.
+  ///
+  /// `None` inherits, `Some(None)` removes the cap, and `Some(Some(value))`
+  /// sets it.
+  pub const fn maximum_interval_ms(&self) -> Option<Option<u64>> {
+    self.maximum_interval_ms
+  }
+}
+
+/// Reads the three states of `maximum_interval_ms`: absent, `null`, number.
+fn deserialize_optional_interval<'de, D>(
+  deserializer: D,
+) -> Result<Option<Option<u64>>, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+/// Concrete retry values after every override has been resolved.
+///
+/// This is what the workflow converts into Temporal's `RetryPolicy` and what
+/// it reports as `max_attempts` on an [`AgentFailure`](super::AgentFailure).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ResolvedRetry {
+  /// Maximum number of attempts, including the first one.
+  pub(crate) maximum_attempts: u32,
+  /// Backoff before the first retry.
+  pub(crate) initial_interval_ms: u64,
+  /// Multiplier applied to each retry interval.
+  pub(crate) backoff_coefficient: f64,
+  /// Maximum backoff interval, if any.
+  pub(crate) maximum_interval_ms: Option<u64>,
+}
+
+impl Default for ResolvedRetry {
   fn default() -> Self {
     Self {
       maximum_attempts: DEFAULT_MAXIMUM_ATTEMPTS,
@@ -373,25 +632,35 @@ impl Default for RetryConfig {
   }
 }
 
-impl RetryConfig {
-  /// Returns the maximum number of attempts.
-  pub const fn maximum_attempts(&self) -> u32 {
-    self.maximum_attempts
-  }
+/// Merges an activity's retry overrides over the platform defaults.
+///
+/// Each field is taken from the activity when it is set, then from the
+/// platform default, and finally from [`ResolvedRetry::default`]. The merge
+/// is field by field, so an activity that only sets `maximum_attempts` still
+/// inherits the platform intervals.
+pub(super) fn resolve_retry(
+  activity: &RetryConfig,
+  platform: &RetryConfig,
+) -> ResolvedRetry {
+  let fallback = ResolvedRetry::default();
 
-  /// Returns the first retry interval.
-  pub const fn initial_interval_ms(&self) -> u64 {
-    self.initial_interval_ms
-  }
-
-  /// Returns the backoff multiplier.
-  pub const fn backoff_coefficient(&self) -> f64 {
-    self.backoff_coefficient
-  }
-
-  /// Returns the maximum retry interval.
-  pub const fn maximum_interval_ms(&self) -> Option<u64> {
-    self.maximum_interval_ms
+  ResolvedRetry {
+    maximum_attempts: activity
+      .maximum_attempts
+      .or(platform.maximum_attempts)
+      .unwrap_or(fallback.maximum_attempts),
+    initial_interval_ms: activity
+      .initial_interval_ms
+      .or(platform.initial_interval_ms)
+      .unwrap_or(fallback.initial_interval_ms),
+    backoff_coefficient: activity
+      .backoff_coefficient
+      .or(platform.backoff_coefficient)
+      .unwrap_or(fallback.backoff_coefficient),
+    maximum_interval_ms: activity
+      .maximum_interval_ms
+      .or(platform.maximum_interval_ms)
+      .unwrap_or(fallback.maximum_interval_ms),
   }
 }
 
@@ -438,7 +707,7 @@ mod tests {
   }
 
   #[test]
-  fn json_reads_preamble_schedule() {
+  fn json_reads_schedules_limits_and_retry_overrides() {
     let config: AgentRuntimeConfig =
       serde_json::from_value(serde_json::json!({
         "worker": { "task_queue": "custom", "max_cached_workflows": 7 },
@@ -446,6 +715,7 @@ mod tests {
           "task_timeout_ms": 2000,
           "run_timeout_ms": 30000,
           "execution_timeout_ms": null,
+          "max_turns": 3,
           "id_conflict_policy": "fail"
         },
         "activities": {
@@ -460,6 +730,14 @@ mod tests {
                 "maximum_interval_ms": 500
               }
             }
+          },
+          "llm": {
+            "schedule": { "start_to_close_timeout_ms": 120_000 },
+            "heartbeat_timeout_ms": 5000
+          },
+          "default_retry": {
+            "maximum_attempts": 7,
+            "initial_interval_ms": 250
           }
         }
       }))
@@ -470,6 +748,7 @@ mod tests {
     assert_eq!(config.workflow().task_timeout_ms(), Some(2_000));
     assert_eq!(config.workflow().run_timeout_ms(), Some(30_000));
     assert_eq!(config.workflow().execution_timeout_ms(), None);
+    assert_eq!(config.workflow().max_turns(), 3);
     assert_eq!(
       config.workflow().id_conflict_policy(),
       IdConflictPolicy::Fail
@@ -477,10 +756,130 @@ mod tests {
     let schedule = config.activities().preamble().schedule();
     assert_eq!(schedule.start_to_close_timeout_ms(), 5_000);
     assert_eq!(schedule.schedule_to_close_timeout_ms(), Some(20_000));
-    assert_eq!(schedule.retry().maximum_attempts(), 3);
-    assert_eq!(schedule.retry().initial_interval_ms(), 50);
-    assert_eq!(schedule.retry().backoff_coefficient(), 1.5);
-    assert_eq!(schedule.retry().maximum_interval_ms(), Some(500));
+    assert_eq!(schedule.retry().maximum_attempts(), Some(3));
+    assert_eq!(schedule.retry().initial_interval_ms(), Some(50));
+    assert_eq!(schedule.retry().backoff_coefficient(), Some(1.5));
+    assert_eq!(schedule.retry().maximum_interval_ms(), Some(Some(500)));
+    let llm = config.activities().llm();
+    assert_eq!(llm.schedule().start_to_close_timeout_ms(), 120_000);
+    assert_eq!(llm.heartbeat_timeout_ms(), 5_000);
+    assert_eq!(
+      config.activities().default_retry().maximum_attempts(),
+      Some(7)
+    );
+    assert_eq!(
+      config.activities().default_retry().initial_interval_ms(),
+      Some(250)
+    );
+  }
+
+  #[rstest]
+  #[case("max_turns", 3)]
+  #[case("max_iterations", 3)]
+  fn workflow_turn_limit_name_is_compatible(
+    #[case] field: &str,
+    #[case] expected: u32,
+  ) {
+    let mut workflow = serde_json::Map::new();
+    workflow.insert(field.to_owned(), serde_json::json!(expected));
+    let config: AgentRuntimeConfig =
+      serde_json::from_value(serde_json::json!({ "workflow": workflow }))
+        .expect("the workflow limit deserializes");
+
+    assert_eq!(config.workflow().max_turns(), expected);
+  }
+
+  #[test]
+  fn llm_defaults_are_longer_than_the_preamble() {
+    let config = AgentRuntimeConfig::default();
+    let llm = config.activities().llm();
+
+    assert_eq!(llm.schedule().start_to_close_timeout_ms(), 600_000);
+    assert_eq!(llm.schedule().schedule_to_close_timeout_ms(), None);
+    assert_eq!(llm.heartbeat_timeout_ms(), 60_000);
+    assert_eq!(config.workflow().max_turns(), 16);
+    assert_eq!(
+      &ResolvedRetry::default(),
+      &ResolvedRetry {
+        maximum_attempts: 5,
+        initial_interval_ms: 100,
+        backoff_coefficient: 2.0,
+        maximum_interval_ms: Some(10_000),
+      }
+    );
+  }
+
+  #[test]
+  fn retry_merges_field_by_field() {
+    let platform: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_attempts": 7,
+      "initial_interval_ms": 500,
+      "backoff_coefficient": 2.0,
+      "maximum_interval_ms": 30000
+    }))
+    .expect("platform retry is valid");
+    let activity: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_attempts": 2
+    }))
+    .expect("activity retry is valid");
+
+    let resolved = resolve_retry(&activity, &platform);
+
+    assert_eq!(resolved.maximum_attempts, 2);
+    assert_eq!(resolved.initial_interval_ms, 500);
+    assert_eq!(resolved.backoff_coefficient, 2.0);
+    assert_eq!(resolved.maximum_interval_ms, Some(30_000));
+  }
+
+  #[test]
+  fn empty_retry_inherits_everything() {
+    let platform: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_attempts": 7,
+      "initial_interval_ms": 500
+    }))
+    .expect("platform retry is valid");
+    let activity: RetryConfig = serde_json::from_value(serde_json::json!({}))
+      .expect("an empty retry inherits");
+
+    let resolved = resolve_retry(&activity, &platform);
+
+    assert_eq!(resolved.maximum_attempts, 7);
+    assert_eq!(resolved.initial_interval_ms, 500);
+    assert_eq!(resolved.backoff_coefficient, 2.0);
+    assert_eq!(resolved.maximum_interval_ms, Some(10_000));
+  }
+
+  #[test]
+  fn null_maximum_interval_round_trips() {
+    let retry: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_interval_ms": null
+    }))
+    .expect("null deserializes");
+    assert_eq!(retry.maximum_interval_ms(), Some(None));
+
+    let json = serde_json::to_value(&retry).expect("retry serializes");
+    assert_eq!(json, serde_json::json!({ "maximum_interval_ms": null }));
+
+    let restored: RetryConfig =
+      serde_json::from_value(json).expect("the round trip deserializes");
+    assert_eq!(restored.maximum_interval_ms(), Some(None));
+  }
+
+  #[test]
+  fn null_maximum_interval_removes_the_cap() {
+    let platform: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_interval_ms": 30000
+    }))
+    .expect("platform retry is valid");
+    let activity: RetryConfig = serde_json::from_value(serde_json::json!({
+      "maximum_interval_ms": null
+    }))
+    .expect("null is a valid override");
+
+    let resolved = resolve_retry(&activity, &platform);
+
+    assert_eq!(activity.maximum_interval_ms(), Some(None));
+    assert_eq!(resolved.maximum_interval_ms, None);
   }
 
   #[test]
@@ -645,6 +1044,97 @@ mod tests {
       .build()
       .expect("no required fields"),
     "agent_runtime.workflow.task_timeout_ms"
+  )]
+  #[case::zero_iterations(
+    AgentRuntimeConfigBuilder::default()
+      .workflow(
+        WorkflowConfigBuilder::default()
+          .max_turns(0)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.workflow.max_turns"
+  )]
+  #[case::zero_llm_start_to_close(
+    AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .llm(
+            LlmSettingsBuilder::default()
+              .schedule(
+                ActivityScheduleBuilder::default()
+                  .start_to_close_timeout_ms(0)
+                  .build()
+                  .expect("no required fields"),
+              )
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "activities.llm.schedule.start_to_close_timeout_ms"
+  )]
+  #[case::zero_llm_heartbeat(
+    AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .llm(
+            LlmSettingsBuilder::default()
+              .heartbeat_timeout_ms(0)
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "activities.llm.heartbeat_timeout_ms"
+  )]
+  #[case::heartbeat_not_below_start_to_close(
+    AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .llm(
+            LlmSettingsBuilder::default()
+              .schedule(
+                ActivityScheduleBuilder::default()
+                  .start_to_close_timeout_ms(5_000)
+                  .build()
+                  .expect("no required fields"),
+              )
+              .heartbeat_timeout_ms(5_000)
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.llm.heartbeat_timeout_ms"
+  )]
+  #[case::invalid_platform_retry(
+    AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .default_retry(
+            RetryConfigBuilder::default()
+              .backoff_coefficient(0.5)
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "backoff_coefficient"
   )]
   fn invalid_values_are_rejected(
     #[case] config: AgentRuntimeConfig,

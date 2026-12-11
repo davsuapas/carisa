@@ -5,4 +5,5 @@
 //! deterministic values only; the worker resolves the rest through the
 //! constructor.
 
+pub(super) mod llm;
 pub(super) mod preamble;

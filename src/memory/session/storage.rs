@@ -5,19 +5,34 @@ use rig_core::completion::Message;
 
 use super::{
   error::LogError,
-  types::{LogMessage, MessageId, SessionMeta, StoredLogMessage},
+  types::{AppendOutcome, LogMessage, SessionMeta, StoredLogMessage},
 };
 
 /// Active backend for a session's ordered history.
 #[async_trait]
 pub trait LogStorage: Send + Sync {
-  /// Appends messages and returns their identifiers in the same order.
+  /// Appends messages and returns one outcome for each input, in order.
+  ///
+  /// The outcome distinguishes a new insert from an existing ID without
+  /// requiring a separate lookup. Existing records are preserved.
   async fn append(
     &self,
     agent_id: &str,
     session_id: &str,
     messages: Vec<LogMessage>,
-  ) -> Result<Vec<MessageId>, LogError>;
+  ) -> Result<Vec<AppendOutcome>, LogError>;
+
+  /// Finds a message by ID in the active conversation partition.
+  ///
+  /// The preamble partition and archived conversation partitions are not
+  /// searched. A message just appended to the active partition must be
+  /// immediately visible here.
+  async fn find_active_message(
+    &self,
+    agent_id: &str,
+    session_id: &str,
+    message_id: &str,
+  ) -> Result<Option<LogMessage>, LogError>;
 
   /// Reads the active message context as completion messages.
   ///

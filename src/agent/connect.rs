@@ -7,7 +7,8 @@
 //!   `reqwest` client wrapped in rig's erased HTTP handle;
 //! - building the completion model from a provider selection and a model
 //!   identifier;
-//! - building a `CompletionRequest` from a resolved model;
+//! - building the validation request for a resolved model and the
+//!   conversation request that carries the preamble plus session history;
 //! - checking a resolved model against the catalog rig ships.
 //!
 //! Keeping the dependency here is a deliberate, local coupling: upgrading or
@@ -31,11 +32,18 @@
 //!
 //! # Retries
 //!
-//! [`Retries`](crate::agent::config::Retries) is *not* a middleware: rig's
-//! middleware observes, it does not re-send. The policy is configuration the
-//! executor's loop consumes.
-
-#![cfg_attr(not(test), expect(dead_code))]
+//! [`Retries`](crate::agent::config::Retries) is executor configuration, not
+//! rig middleware: rig's middleware observes a request, it cannot re-send one.
+//! [`RetryingClient`] wraps the transport inside the erased handle, so the
+//! headers are applied once, outside the retry loop. A transport failure or a
+//! transient status is re-sent before rig sees it, which absorbs short
+//! outages inside a single activity attempt.
+//!
+//! Temporal still owns retries between activity attempts. The worst case for
+//! one attempt is `(max_retries + 1) * timeout + sum(backoffs)`, which must fit
+//! inside the activity `start_to_close` timeout. Because a re-sent POST can be
+//! processed twice by the provider (duplicating token consumption),
+//! `max_retries: 0` disables the HTTP layer.
 
 use std::{collections::HashMap, fs, str::FromStr, time::Duration};
 
@@ -58,9 +66,10 @@ use rig_core::{
 use rig_reqwest::{ReqwestClient, reqwest};
 
 use super::{
-  config::{CallerIdentity, Model, Provider, Transport},
+  config::{CallerIdentity, Generation, Model, Provider, Transport},
   error::PlatformError,
   resolve::ResolvedModel,
+  retry::RetryingClient,
 };
 
 pub use rig_core::providers::registry::ProviderId;
@@ -122,7 +131,6 @@ pub(super) fn validate_headers(
 /// [`PlatformError::Invalid`] when the provider is not configurable by this
 /// build, the credential cannot be resolved, the client cannot be built, or
 /// a header is malformed.
-#[expect(dead_code)]
 pub(super) fn completion_model(
   resolved: &ResolvedModel<'_>,
   transport: Option<&Transport>,
@@ -183,7 +191,43 @@ pub(super) fn request_for(
   resolved: &ResolvedModel<'_>,
   prompt: impl Into<Message>,
 ) -> CompletionRequest {
-  let generation = resolved.generation();
+  apply_generation(CompletionRequest::new(prompt), resolved.generation())
+}
+
+/// Builds the request of one conversation turn.
+///
+/// `history` comes from session storage and holds the conversation without
+/// the preamble. The preamble is inserted once as the leading system message,
+/// so a request always has exactly one copy regardless of how many turns have
+/// been stored.
+pub(super) fn request_with_history(
+  generation: &Generation,
+  preamble: &Message,
+  history: Vec<Message>,
+) -> CompletionRequest {
+  let request =
+    CompletionRequest::from(history).preamble(system_content(preamble));
+  apply_generation(request, generation)
+}
+
+/// Returns the text of a system message, or an empty string for any other
+/// variant.
+///
+/// The agent runtime always renders the preamble as `Message::System`, so the
+/// fallback cannot hide a runtime configuration error; it only keeps the
+/// conversion total.
+fn system_content(message: &Message) -> &str {
+  match message {
+    Message::System { content } => content,
+    _ => "",
+  }
+}
+
+/// Applies the resolved generation settings to `request`.
+fn apply_generation(
+  mut request: CompletionRequest,
+  generation: &Generation,
+) -> CompletionRequest {
   let mut options =
     GenerationOptions::new().on_unsupported(OnUnsupported::Error);
   if let Some(top_p) = generation.top_p() {
@@ -193,7 +237,7 @@ pub(super) fn request_for(
     options = options.seed(seed);
   }
 
-  let mut request = CompletionRequest::new(prompt)
+  request = request
     .temperature(generation.temperature())
     .max_tokens(generation.max_tokens().map(u64::from))
     .options(options);
@@ -324,7 +368,10 @@ fn build_http(
     PlatformError::invalid(&path, format!("HTTP client: {error}"))
   })?;
 
-  let mut http = DynHttpClient::new(ReqwestClient::from(client));
+  let mut http = DynHttpClient::new(RetryingClient::new(
+    ReqwestClient::from(client),
+    provider.retries().clone(),
+  ));
   let headers = all_headers(provider, transport)?;
   if !headers.is_empty() {
     http = http.with_middleware(HeaderMiddleware { headers });
@@ -406,8 +453,7 @@ mod tests {
   use crate::agent::{
     AgentBuilder, AgentModel, AgentPlatform, AgentPlatformBuilder, Secret,
     config::{
-      Generation, GenerationBuilder, ModelBuilder, ProviderBuilder,
-      TransportBuilder,
+      GenerationBuilder, ModelBuilder, ProviderBuilder, TransportBuilder,
     },
   };
   use crate::memory::session::inmemory::InMemoryLogStorage;

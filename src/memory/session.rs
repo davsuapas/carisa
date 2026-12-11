@@ -25,6 +25,10 @@
 //! 2. the stream is finished and folded into one assistant turn,
 //! 3. durable messages are saved into the active session log,
 //! 4. an inactive session can later be moved to archival storage.
+//!
+//! Appends report atomically whether each message was inserted or already
+//! existed. Retry-sensitive callers can read an existing record only when
+//! needed, avoiding an unconditional read after every successful write.
 
 pub mod error;
 pub mod migration;
@@ -37,6 +41,6 @@ pub mod inmemory;
 pub use error::LogError;
 pub use storage::{ColdStorage, LogStorage, SessionMetaStore};
 pub use types::{
-  AgentId, Etiqueta, LogMessage, MessageId, RIG_CORE_VERSION, SessionId,
-  SessionMeta, StoredLogMessage, TimestampMillis,
+  AgentId, AppendOutcome, Etiqueta, LogMessage, MessageId, RIG_CORE_VERSION,
+  SessionId, SessionMeta, StoredLogMessage, TimestampMillis,
 };

@@ -40,10 +40,14 @@
 //! written only if its id is absent from partition `0`. A condensation advances
 //! the pointer and writes its message only if the message id is absent from the
 //! newly opened partition. Missing or legacy pointers below `1` are normalized
-//! to `1` in the same pipeline.
+//! to `1` in the same pipeline. The pipeline returns each insert result so
+//! callers can distinguish new writes from duplicates without another read.
 //!
 //! `append` is expected to receive few messages per call, so messages are
 //! compressed one by one.
+//! `find_active_message` uses the partition pointer and `HGET` to recover one
+//! stored completion and its activity result without scanning older
+//! partitions.
 //!
 //! # Read path (`history`)
 //!
@@ -73,7 +77,7 @@ use redis::{AsyncCommands, Client, aio::ConnectionManager};
 use rig_core::completion::Message;
 
 use crate::session::{
-  Etiqueta, LogError, LogMessage, MessageId, SessionMeta, StoredLogMessage,
+  AppendOutcome, Etiqueta, LogError, LogMessage, SessionMeta, StoredLogMessage,
   storage::{LogStorage, SessionMetaStore},
 };
 
@@ -271,12 +275,12 @@ where
     agent_id: &str,
     session_id: &str,
     messages: Vec<LogMessage>,
-  ) -> Result<Vec<MessageId>, LogError> {
+  ) -> Result<Vec<AppendOutcome>, LogError> {
     if messages.is_empty() {
       return Ok(Vec::new());
     }
 
-    let mut encoded: Vec<(MessageId, Vec<u8>, Etiqueta)> =
+    let mut encoded: Vec<(String, Vec<u8>, Etiqueta)> =
       Vec::with_capacity(messages.len());
     for message in messages {
       let payload = self.encode_message_sized(&message).await?;
@@ -302,7 +306,7 @@ where
     let mut pipeline = redis::pipe();
     pipeline.atomic();
     if needs_pointer_init {
-      pipeline.set(&pointer_key, partition);
+      pipeline.set(&pointer_key, partition).ignore();
     }
     for (id, payload, etiqueta) in &encoded {
       match etiqueta {
@@ -327,9 +331,60 @@ where
         }
       }
     }
-    pipeline.query_async::<()>(&mut connection).await?;
+    let inserted: Vec<i64> = pipeline.query_async(&mut connection).await?;
+    if inserted.len() != encoded.len() {
+      return Err(LogError::Internal {
+        message: "Redis append returned an unexpected number of outcomes"
+          .to_owned(),
+      });
+    }
 
-    Ok(encoded.into_iter().map(|(id, _, _)| id).collect())
+    encoded
+      .into_iter()
+      .zip(inserted)
+      .map(|((message_id, _, _), inserted)| match inserted {
+        0 => Ok(AppendOutcome::AlreadyPresent { message_id }),
+        1 => Ok(AppendOutcome::Inserted { message_id }),
+        _ => Err(LogError::Internal {
+          message: "Redis append returned an invalid insert outcome".to_owned(),
+        }),
+      })
+      .collect()
+  }
+
+  async fn find_active_message(
+    &self,
+    agent_id: &str,
+    session_id: &str,
+    message_id: &str,
+  ) -> Result<Option<LogMessage>, LogError> {
+    let mut connection = self.connection.clone();
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let current: Option<i64> = redis::cmd("GET")
+      .arg(&pointer_key)
+      .query_async(&mut connection)
+      .await?;
+    let partition = current
+      .unwrap_or(FIRST_CONVERSATION_PARTITION)
+      .max(FIRST_CONVERSATION_PARTITION);
+    let part_key = partition_key(agent_id, session_id, partition);
+    let payload: Option<Vec<u8>> = redis::cmd("HGET")
+      .arg(&part_key)
+      .arg(message_id)
+      .query_async(&mut connection)
+      .await?;
+    let Some(payload) = payload else {
+      return Ok(None);
+    };
+
+    let message = if payload.len() < self.compress_blocking_threshold {
+      decompress(&payload)?
+    } else {
+      tokio::task::spawn_blocking(move || decompress(&payload))
+        .await
+        .map_err(LogError::Task)??
+    };
+    Ok(Some(message))
   }
 
   async fn history(
@@ -616,7 +671,12 @@ mod tests {
       .await
       .expect("append should succeed");
 
-    assert_eq!(ids, vec![message.id]);
+    assert_eq!(
+      ids,
+      vec![AppendOutcome::Inserted {
+        message_id: message.id
+      }]
+    );
   }
 
   #[tokio::test]
@@ -654,7 +714,137 @@ mod tests {
       .await
       .expect("duplicate append should do no write");
 
-    assert_eq!(ids, vec![message.id]);
+    assert_eq!(
+      ids,
+      vec![AppendOutcome::AlreadyPresent {
+        message_id: message.id
+      }]
+    );
+  }
+
+  #[tokio::test]
+  async fn append_duplicate_preamble_returns_the_same_id_without_overwriting() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let preamble = LogMessage::with_id(
+      "01J000000000000000000012",
+      agent_id,
+      "Agent Smith",
+      session_id,
+      1_700_000_000_000,
+      Etiqueta::Preamble,
+      Message::system("system prompt"),
+    );
+    let json = serde_json::to_vec(&preamble).unwrap();
+    let payload = compress(&json, DEFAULT_ZSTD_LEVEL).unwrap();
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let initial_key = partition_key(agent_id, session_id, INITIAL_PARTITION);
+
+    let first_pipeline = redis::pipe()
+      .atomic()
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&initial_key, &preamble.id, &payload)
+      .clone();
+    let retry_pipeline = redis::pipe()
+      .atomic()
+      .hset_nx(&initial_key, &preamble.id, &payload)
+      .clone();
+
+    let mock = MockRedisConnection::new(vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::with_values(
+        first_pipeline,
+        Ok(vec![Value::Array(vec![Value::Okay, Value::Int(1)])]),
+      ),
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(1_i64)),
+      MockCmd::with_values(
+        retry_pipeline,
+        Ok(vec![Value::Array(vec![Value::Int(0)])]),
+      ),
+    ])
+    .assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let first = storage
+      .append(agent_id, session_id, vec![preamble.clone()])
+      .await
+      .expect("first preamble append should succeed");
+    let replay = storage
+      .append(agent_id, session_id, vec![preamble.clone()])
+      .await
+      .expect("replayed preamble append should succeed");
+
+    assert_eq!(
+      first,
+      vec![AppendOutcome::Inserted {
+        message_id: preamble.id.clone()
+      }]
+    );
+    assert_eq!(
+      replay,
+      vec![AppendOutcome::AlreadyPresent {
+        message_id: preamble.id
+      }]
+    );
+  }
+
+  #[tokio::test]
+  async fn find_active_message_reads_the_current_partition_entry() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let message_id = "01J000000000000000000013";
+    let completion_output = r#"{"message_id":"01J000000000000000000013"}"#;
+    let message = sample_message(message_id, agent_id, session_id)
+      .with_completion_output(completion_output.to_owned());
+    let payload =
+      compress(&serde_json::to_vec(&message).unwrap(), DEFAULT_ZSTD_LEVEL)
+        .unwrap();
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let part_key = partition_key(agent_id, session_id, 2);
+
+    let mock = MockRedisConnection::new(vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(2_i64)),
+      MockCmd::new(
+        redis::cmd("HGET").arg(&part_key).arg(message_id),
+        Ok(payload),
+      ),
+    ])
+    .assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let found = storage
+      .find_active_message(agent_id, session_id, message_id)
+      .await
+      .expect("lookup should succeed")
+      .expect("the active partition contains the message");
+
+    assert_eq!(found.id, message_id);
+    assert_eq!(found.completion_output(), Some(completion_output));
+  }
+
+  #[tokio::test]
+  async fn find_active_message_returns_none_when_id_is_absent() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let message_id = "01J000000000000000000014";
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let part_key = partition_key(agent_id, session_id, 2);
+    let mock = MockRedisConnection::new(vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(2_i64)),
+      MockCmd::new(
+        redis::cmd("HGET").arg(&part_key).arg(message_id),
+        Ok(Value::Nil),
+      ),
+    ])
+    .assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let found = storage
+      .find_active_message(agent_id, session_id, message_id)
+      .await
+      .expect("lookup should succeed");
+
+    assert!(found.is_none());
   }
 
   #[tokio::test]
@@ -706,8 +896,12 @@ mod tests {
     let mock =
       MockRedisConnection::new(commands).assert_all_commands_consumed();
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
-    let expected_ids: Vec<MessageId> =
-      messages.iter().map(|message| message.id.clone()).collect();
+    let expected_ids: Vec<AppendOutcome> = messages
+      .iter()
+      .map(|message| AppendOutcome::Inserted {
+        message_id: message.id.clone(),
+      })
+      .collect();
 
     let ids = storage
       .append(agent_id, session_id, messages)
@@ -745,7 +939,7 @@ mod tests {
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(2_i64)),
       MockCmd::with_values(
         expected_pipeline,
-        Ok(vec![Value::Array(vec![Value::Int(3), Value::Int(1)])]),
+        Ok(vec![Value::Array(vec![Value::Int(1)])]),
       ),
     ])
     .assert_all_commands_consumed();
@@ -757,7 +951,12 @@ mod tests {
       .await
       .expect("append should succeed");
 
-    assert_eq!(ids, vec![message.id]);
+    assert_eq!(
+      ids,
+      vec![AppendOutcome::Inserted {
+        message_id: message.id
+      }]
+    );
   }
 
   #[tokio::test]
@@ -789,11 +988,7 @@ mod tests {
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
       MockCmd::with_values(
         expected_pipeline,
-        Ok(vec![Value::Array(vec![
-          Value::Okay,
-          Value::Int(1),
-          Value::Int(1),
-        ])]),
+        Ok(vec![Value::Array(vec![Value::Okay, Value::Int(1)])]),
       ),
     ])
     .assert_all_commands_consumed();
@@ -805,7 +1000,12 @@ mod tests {
       .await
       .expect("append should succeed");
 
-    assert_eq!(ids, vec![message.id]);
+    assert_eq!(
+      ids,
+      vec![AppendOutcome::Inserted {
+        message_id: message.id
+      }]
+    );
   }
 
   #[tokio::test]
@@ -847,8 +1047,7 @@ mod tests {
       MockCmd::with_values(
         expected_pipeline,
         Ok(vec![Value::Array(vec![
-          Value::Int(1),
-          Value::Int(1),
+          Value::Okay,
           Value::Int(1),
           Value::Int(1),
           Value::Int(1),
@@ -868,7 +1067,14 @@ mod tests {
       .await
       .expect("append should succeed");
 
-    assert_eq!(ids, vec![m1.id, m2.id, m3.id]);
+    assert_eq!(
+      ids,
+      vec![
+        AppendOutcome::Inserted { message_id: m1.id },
+        AppendOutcome::Inserted { message_id: m2.id },
+        AppendOutcome::Inserted { message_id: m3.id },
+      ]
+    );
   }
 
   #[tokio::test]
@@ -922,7 +1128,12 @@ mod tests {
       .await
       .expect("append should succeed even via spawn_blocking");
 
-    assert_eq!(ids, vec![message.id]);
+    assert_eq!(
+      ids,
+      vec![AppendOutcome::Inserted {
+        message_id: message.id
+      }]
+    );
   }
 
   #[tokio::test]

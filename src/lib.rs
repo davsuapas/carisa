@@ -22,7 +22,7 @@
 //! use carisa_core::agent::{Model, Provider, ProviderId};
 //! use carisa_core::memory::session::inmemory::InMemoryLogStorage;
 //! use carisa_core::{
-//!   AgentBuilder, AgentPlatformBuilder, Worker, WorkerSetBuilder,
+//!   AgentBuilder, AgentPlatformBuilder, AgentStatus, Worker, WorkerSetBuilder,
 //! };
 //! use temporalio_client::{Client, ClientOptions, ConnectionOptions, Url};
 //! use temporalio_sdk::Runtime;
@@ -66,7 +66,21 @@
 //!   let shutdown = async move {
 //!     let result = async {
 //!       for agent_loop in platform.run_all(&client).await? {
-//!         agent_loop.result().await?;
+//!         let result = agent_loop.result().await?;
+//!         match result.status {
+//!           AgentStatus::Stopped => {
+//!             if let Some(message) = &result.final_message {
+//!               println!("{}", message.text);
+//!             }
+//!             println!("tokens: {:?}", result.usage.total_tokens);
+//!           }
+//!           AgentStatus::Failed => {
+//!             if let Some(failure) = &result.failure {
+//!               println!("failed in {:?}: {}", failure.stage, failure.cause);
+//!             }
+//!           }
+//!           _ => {}
+//!         }
 //!       }
 //!       Ok::<(), carisa_core::agent::WorkflowError>(())
 //!     }
@@ -81,9 +95,10 @@
 //! }
 //! ```
 //!
-//! The example uses Ollama's provider identity only to satisfy platform
-//! configuration; the current workflow stores the agent preamble and does not
-//! call a model. See [`agent`] for provider, model, and workflow configuration.
+//! The example uses Ollama's provider identity; the workflow calls the model,
+//! so an Ollama server must be running with the `llama3.2` model pulled. The
+//! in-memory log storage keeps the session history in the process. See
+//! [`agent`] for provider, model, and workflow configuration.
 //!
 //! # Modules
 //!
@@ -95,8 +110,8 @@
 //!   Markdown.
 //! - [`memory`]: durable session history. It defines the storage abstraction
 //!   and provides in-memory and Redis implementations.
-//! - [`identity`]: shared agent and session identifier aliases, plus the ULID
-//!   generator used for new sessions.
+//! - [`identity`]: shared agent and session identifier aliases, plus ULID
+//!   generation for new sessions.
 //!
 //! The most used types are re-exported at the crate root.
 
@@ -107,8 +122,9 @@ pub mod skill;
 
 pub use agent::{
   Agent, AgentBuilder, AgentModel, AgentModelBuilder, AgentPlatform,
-  AgentPlatformBuilder, AgentRuntimeConfig, AgentRuntimeConfigBuilder,
-  PlatformError, Worker, WorkerBuilder, WorkerError, WorkerSet,
+  AgentPlatformBuilder, AgentResult, AgentRuntimeConfig,
+  AgentRuntimeConfigBuilder, AgentStatus, FinalMessage, PlatformError,
+  UsageSummary, Worker, WorkerBuilder, WorkerError, WorkerSet,
   WorkerSetBuilder,
 };
 pub use identity::{AgentId, SessionId, generate_id};

@@ -1,7 +1,9 @@
-//! Construction of an agent runtime and its initial system message.
+//! Construction of an agent runtime: model, preamble, and streaming.
 //!
-//! The runtime combines the agent's instructions with its skill manager. Its
-//! preamble is a Rig system message, kept separate from conversation history.
+//! The runtime combines the agent's instructions with its skill manager and
+//! holds the completion model the worker built for that agent. Its preamble
+//! is a Rig system message, kept separate from conversation history; every
+//! request inserts it once ahead of the stored messages.
 //!
 //! The skill manager is a construction-time helper: it renders the catalog and
 //! the always-loaded skills into the preamble and is dropped afterwards. The
@@ -9,54 +11,46 @@
 //! registry until skill loading is wired into the loop, and retaining it would
 //! hold a second copy of every skill body per agent. When `load_skill` lands it
 //! will rebuild the registry from the platform's agents.
+//!
+//! The model is stored erased to [`Completion`], so the worker can inject
+//! either a configured provider model or a scripted test model without the
+//! rest of the crate naming a concrete rig wire.
 
 use std::sync::Arc;
 
-use rig_core::completion::Message;
+use rig_core::{
+  completion::Message, driver::DynModel, error::ProviderError,
+  operation::Completion, streaming::Streamed,
+};
 
 use crate::{
-  agent::types::Agent,
+  agent::{config::Generation, connect::request_with_history, types::Agent},
   skill::manager::{SkillManager, SkillPrompt},
 };
 
 /// Runtime state for one configured agent.
 #[derive(Debug)]
 pub(super) struct AgentRuntime {
+  model: DynModel<Completion>,
   preamble: Arc<Message>,
+  generation: Generation,
 }
 
 impl AgentRuntime {
-  /// Builds a runtime from an agent and its skill definitions.
+  /// Builds a runtime from an agent, its completion model, and the resolved
+  /// generation settings.
   ///
-  /// The agent is borrowed: only its instructions are copied, as the rendered
-  /// skill prefix is prepended to them.
-  #[must_use]
-  pub(crate) fn from_agent(agent: &Agent) -> Self {
-    let instructions = agent.instructions();
-    let skill_manager =
-      SkillManager::new(agent.platform_skills(), agent.domain_skills());
-    let catalog = skill_manager.catalog_prompt();
-    let mut content = String::with_capacity(
-      prefix_len(catalog.as_ref(), skill_manager.bootstrap_prompts())
-        .saturating_add(instructions.len()),
-    );
-
-    if let Some(catalog) = &catalog {
-      content.push_str(catalog.as_str());
-    }
-    for prompt in skill_manager.bootstrap_prompts() {
-      if !content.is_empty() {
-        content.push_str("\n\n");
-      }
-      content.push_str(prompt.as_str());
-    }
-    if !content.is_empty() {
-      content.push_str("\n\n");
-    }
-    content.push_str(instructions);
-
+  /// The agent is borrowed: only its instructions and skills are rendered into
+  /// the preamble.
+  pub(crate) fn new(
+    agent: &Agent,
+    model: DynModel<Completion>,
+    generation: Generation,
+  ) -> Self {
     Self {
-      preamble: Arc::new(Message::system(content)),
+      model,
+      preamble: render_preamble(agent),
+      generation,
     }
   }
 
@@ -65,23 +59,66 @@ impl AgentRuntime {
     &self.preamble
   }
 
-  /// Returns the initial system message for Rig or session storage.
+  /// Opens a streamed LLM completion for `history`.
   ///
-  /// The message is moved when no other owner exists and cloned otherwise.
+  /// The request contains the preamble once, as the leading system message,
+  /// followed by the stored conversation. The history is validated before it
+  /// is sent so an empty or malformed turn fails without contacting the
+  /// provider.
   ///
-  /// The optional skill catalog comes first, followed by skills marked
-  /// `always_load`, and the agent's instructions last. This message is not
-  /// conversation history; wrap it with
-  /// [`LogMessage::preamble`](crate::memory::session::LogMessage::preamble)
-  /// when storing it.
-  #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "kept as the owning form of the preamble")
+  /// # Errors
+  ///
+  /// [`ProviderError`] when the request has no content, the model refuses a
+  /// configured option, or the transport cannot open the stream.
+  #[expect(
+    clippy::result_large_err,
+    reason = "rig's ProviderError is the boundary error and boxing it here \
+              would only move the allocation to every caller"
   )]
-  #[must_use]
-  pub(crate) fn into_preamble(self) -> Message {
-    Arc::unwrap_or_clone(self.preamble)
+  pub(crate) fn stream_llm(
+    &self,
+    history: Vec<Message>,
+  ) -> Result<Streamed<Completion>, ProviderError> {
+    let request =
+      request_with_history(&self.generation, self.preamble.as_ref(), history);
+    request.validate_message_content()?;
+
+    self.model.stream(request)
   }
+}
+
+/// Renders the agent preamble.
+///
+/// The optional skill catalog comes first, followed by skills marked
+/// `always_load`, and the agent's instructions last. This message is not
+/// conversation history; wrap it with
+/// [`LogMessage::preamble`](crate::memory::session::LogMessage::preamble)
+/// when storing it.
+pub(super) fn render_preamble(agent: &Agent) -> Arc<Message> {
+  let instructions = agent.instructions();
+  let skill_manager =
+    SkillManager::new(agent.platform_skills(), agent.domain_skills());
+  let catalog = skill_manager.catalog_prompt();
+  let mut content = String::with_capacity(
+    prefix_len(catalog.as_ref(), skill_manager.bootstrap_prompts())
+      .saturating_add(instructions.len()),
+  );
+
+  if let Some(catalog) = &catalog {
+    content.push_str(catalog.as_str());
+  }
+  for prompt in skill_manager.bootstrap_prompts() {
+    if !content.is_empty() {
+      content.push_str("\n\n");
+    }
+    content.push_str(prompt.as_str());
+  }
+  if !content.is_empty() {
+    content.push_str("\n\n");
+  }
+  content.push_str(instructions);
+
+  Arc::new(Message::system(content))
 }
 
 /// Space the rendered skill prefix needs, separators included.
@@ -105,6 +142,8 @@ fn prefix_len(
 
 #[cfg(test)]
 mod tests {
+  use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
   use super::*;
   use crate::{
     AgentBuilder, DomainSkill, PlatformSkill,
@@ -141,6 +180,20 @@ mod tests {
     content
   }
 
+  fn test_agent() -> Agent {
+    AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("agent instructions".to_owned())
+      .build()
+      .expect("agent instructions are provided")
+  }
+
+  fn streamed_model(turns: usize) -> MockCompletionModel {
+    MockCompletionModel::from_stream_turns(
+      std::iter::repeat_with(Vec::<MockStreamEvent>::new).take(turns),
+    )
+  }
+
   #[test]
   fn preamble_orders_catalog_bootstrap_and_agent_instructions() {
     let agent = AgentBuilder::default()
@@ -154,8 +207,8 @@ mod tests {
       .domain_skills(vec![domain_skill("domain-skill")])
       .build()
       .expect("agent instructions are provided");
-    let runtime = AgentRuntime::from_agent(&agent);
-    let preamble = system_content(runtime.preamble().as_ref());
+    let preamble = render_preamble(&agent);
+    let preamble = system_content(preamble.as_ref());
 
     let catalog = preamble
       .find("- id: catalog-skill")
@@ -180,20 +233,85 @@ mod tests {
 
   #[test]
   fn preamble_without_skills_contains_only_instructions() {
-    let agent = AgentBuilder::default()
-      .id("agent".to_owned())
-      .instructions("only instructions".to_owned())
-      .build()
-      .expect("agent instructions are provided");
-    let runtime = AgentRuntime::from_agent(&agent);
+    let agent = test_agent();
+    let preamble = render_preamble(&agent);
 
+    assert_eq!(system_content(preamble.as_ref()), "agent instructions");
+  }
+
+  #[test]
+  fn request_has_one_system_message_then_the_history() {
+    let agent = test_agent();
+    let model = streamed_model(1);
+    let runtime =
+      AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
+
+    runtime
+      .stream_llm(vec![Message::user("hello")])
+      .expect("the stream opens");
+
+    let requests = model.requests();
+    let request = requests.first().expect("one request was recorded");
+    assert_eq!(request.chat_history.len(), 2);
     assert_eq!(
-      system_content(runtime.preamble().as_ref()),
-      "only instructions"
+      system_content(request.chat_history.first().expect("system first")),
+      "agent instructions"
     );
     assert_eq!(
-      system_content(&runtime.into_preamble()),
-      "only instructions"
+      request.chat_history.get(1).map(AsRef::as_ref),
+      Some(&Message::user("hello"))
     );
+  }
+
+  #[test]
+  fn every_request_has_exactly_one_system_message() {
+    let agent = test_agent();
+    let model = streamed_model(2);
+    let runtime =
+      AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
+
+    runtime
+      .stream_llm(vec![Message::user("first")])
+      .expect("the first stream opens");
+    runtime
+      .stream_llm(vec![Message::user("first"), Message::user("second")])
+      .expect("the second stream opens");
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+      let system_count = request
+        .chat_history
+        .iter()
+        .filter(|message| matches!(message.as_ref(), Message::System { .. }))
+        .count();
+      assert_eq!(system_count, 1);
+    }
+    assert_eq!(
+      requests
+        .iter()
+        .map(|request| request.chat_history.len())
+        .collect::<Vec<_>>(),
+      vec![2, 2],
+      "consecutive user messages are shaped into one message"
+    );
+  }
+
+  #[test]
+  fn empty_history_still_carries_the_preamble() {
+    let agent = test_agent();
+    let model = streamed_model(1);
+    let runtime =
+      AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
+
+    runtime.stream_llm(Vec::new()).expect("the stream opens");
+
+    let requests = model.requests();
+    let request = requests.first().expect("one request was recorded");
+    assert_eq!(request.chat_history.len(), 1);
+    assert!(matches!(
+      request.chat_history.first().map(AsRef::as_ref),
+      Some(Message::System { .. })
+    ));
   }
 }

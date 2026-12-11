@@ -18,6 +18,7 @@ use crate::{
 /// everything.
 #[derive(Builder, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[builder(pattern = "owned")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AgentModel {
   /// Model identifier.
@@ -93,6 +94,17 @@ pub struct Agent {
   /// Optional explicit model binding for this agent.
   #[builder(default, setter(into, strip_option))]
   model: Option<AgentModel>,
+  /// Optional cap on completion calls for one workflow run.
+  ///
+  /// When set, it overrides the platform default
+  /// ([`WorkflowConfig::max_turns`]). The value is reserved for the
+  /// conversation and signal phase: a workflow today consumes exactly one
+  /// turn, so it is not reached without tools.
+  ///
+  /// [`WorkflowConfig::max_turns`]: crate::agent::WorkflowConfig::max_turns
+  #[builder(default, setter(into, strip_option))]
+  #[serde(alias = "max_iterations")]
+  max_turns: Option<u32>,
 }
 
 impl Agent {
@@ -124,6 +136,14 @@ impl Agent {
   /// Returns the optional model configuration for the agent.
   pub const fn model(&self) -> Option<&AgentModel> {
     self.model.as_ref()
+  }
+
+  /// Returns the per-agent turn limit, when set.
+  ///
+  /// A `None` inherits the platform's workflow limit. The limit is reserved
+  /// for the conversation and signal phase and is not reached without tools.
+  pub const fn max_turns(&self) -> Option<u32> {
+    self.max_turns
   }
 }
 
@@ -245,6 +265,26 @@ mod tests {
   }
 
   #[test]
+  fn max_turns_is_optional_and_preserved() {
+    let agent = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .max_turns(3_u32)
+      .build()
+      .expect("id and instructions provided");
+
+    assert_eq!(agent.max_turns(), Some(3));
+
+    let default = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .build()
+      .expect("id and instructions provided");
+
+    assert_eq!(default.max_turns(), None);
+  }
+
+  #[test]
   fn id_is_required() {
     let error = AgentBuilder::default()
       .instructions("Instructions".to_owned())
@@ -314,5 +354,15 @@ mod tests {
       model.additional_params().get("reasoning_effort"),
       Some(&serde_json::json!("max"))
     );
+  }
+
+  #[test]
+  fn agent_model_rejects_unknown_fields() {
+    let result = serde_json::from_value::<AgentModel>(serde_json::json!({
+      "id": "model-id",
+      "bogus": true
+    }));
+
+    assert!(result.is_err(), "an unknown key must not be ignored");
   }
 }

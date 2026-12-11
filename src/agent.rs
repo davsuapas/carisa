@@ -55,7 +55,7 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
-//! use carisa_core::{AgentBuilder, AgentPlatformBuilder};
+//! use carisa_core::{AgentBuilder, AgentPlatformBuilder, AgentStatus};
 //! use carisa_core::memory::session::inmemory::InMemoryLogStorage;
 //! use temporalio_client::Client;
 //!
@@ -75,7 +75,18 @@
 //!
 //!   let started = platform.run_all(client).await?;
 //!   for agent_loop in started {
-//!     agent_loop.result().await?;
+//!     let result = agent_loop.result().await?;
+//!     match result.status {
+//!       AgentStatus::Stopped => {
+//!         if let Some(message) = &result.final_message {
+//!           println!("{}", message.text);
+//!         }
+//!       }
+//!       AgentStatus::Failed => {
+//!         eprintln!("agent failed: {:?}", result.failure);
+//!       }
+//!       _ => {}
+//!     }
 //!   }
 //!   Ok(())
 //! }
@@ -86,17 +97,72 @@
 //! [`AgentPlatformBuilder::from_env_path`]. The environment may also provide
 //! credentials referenced by the file. See the crate-level quick start for
 //! an example that creates and runs the worker and client together.
+//!
+//! # Results
+//!
+//! [`AgentPlatform::run_all`] and [`AgentPlatform::run`] return one
+//! [`StartedAgentLoop`] per agent. Awaiting [`StartedAgentLoop::result`]
+//! yields an [`AgentResult`], a provider-neutral value:
+//!
+//! - [`AgentResult::status`] is [`AgentStatus::Stopped`] when the model
+//!   answered, or [`AgentStatus::Failed`] when the loop could not finish.
+//! - [`AgentResult::final_message`] carries the answer text and reasoning; it
+//!   is set only when the status is `Stopped`.
+//! - [`AgentResult::final_message_id`] names the raw rig message kept in
+//!   session storage.
+//! - [`AgentResult::usage`] accumulates token counts and cost.
+//! - [`AgentResult::failure`] explains a `Failed` status without prompt or
+//!   response content.
+//!
+//! A result never contains tool calls: the request does not advertise tools,
+//! so a provider that returns them fails the turn. A `Failed` status therefore
+//! means the loop produced no answer, not that a tool step is pending.
+//! `iterations` is 1 on success and 0 on failure, because a workflow consumes
+//! exactly one turn today. `max_turns` is reserved for the conversation
+//! and signal phase and is not reached without tools.
+//!
+//! [`AgentResult`] is `#[non_exhaustive]`: inspect it, do not build it.
+//!
+//! ```rust,no_run
+//! use carisa_core::agent::{AgentStatus, StartedAgentLoop};
+//!
+//! async fn print_answer(
+//!   agent_loop: &StartedAgentLoop,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!   let result = agent_loop.result().await?;
+//!   match result.status {
+//!     AgentStatus::Stopped => {
+//!       if let Some(message) = &result.final_message {
+//!         println!("{}", message.text);
+//!       }
+//!       println!("tokens: {:?}", result.usage.total_tokens);
+//!     }
+//!     AgentStatus::Failed => {
+//!       if let Some(failure) = &result.failure {
+//!         println!("failed in {:?}: {}", failure.stage, failure.cause);
+//!       }
+//!     }
+//!     _ => {}
+//!   }
+//!   Ok(())
+//! }
+//! ```
 
 mod activities;
 mod config;
 mod connect;
 mod error;
+mod llm;
+mod machine;
 mod platform;
 mod provider;
 mod resolve;
+mod retry;
 mod runtime;
 mod runtime_config;
 mod secret;
+#[cfg(test)]
+mod test_support;
 mod types;
 pub mod worker;
 mod workflow;
@@ -107,14 +173,16 @@ pub use config::{
   RetriesBuilder, Tls, TlsBuilder, Transport, TransportBuilder,
 };
 pub use error::{PlatformError, WorkflowError};
+pub use llm::{FinalMessage, UsageSummary};
+pub use machine::{AgentFailure, AgentResult, AgentStatus, FailureStage};
 pub use platform::{AgentPlatform, AgentPlatformBuilder};
 pub use provider::ProviderId;
 pub use runtime_config::{
   ActivitiesConfig, ActivitiesConfigBuilder, ActivitySchedule,
   ActivityScheduleBuilder, AgentRuntimeConfig, AgentRuntimeConfigBuilder,
-  IdConflictPolicy, PreambleSettings, PreambleSettingsBuilder, RetryConfig,
-  RetryConfigBuilder, WorkerConfig, WorkerConfigBuilder, WorkflowConfig,
-  WorkflowConfigBuilder,
+  IdConflictPolicy, LlmSettings, LlmSettingsBuilder, PreambleSettings,
+  PreambleSettingsBuilder, RetryConfig, RetryConfigBuilder, WorkerConfig,
+  WorkerConfigBuilder, WorkflowConfig, WorkflowConfigBuilder,
 };
 pub use secret::Secret;
 pub use types::{Agent, AgentBuilder, AgentModel, AgentModelBuilder};

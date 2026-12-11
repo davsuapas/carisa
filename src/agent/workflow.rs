@@ -1,18 +1,23 @@
 //! Temporal workflow that runs one agent loop.
 //!
 //! The workflow is deterministic: it only forwards the values it received in
-//! [`AgentLoopInput`] and schedules the preamble activity. It never reads the
-//! clock, performs I/O, or derives identifiers; `agent_id`, `session_id`,
-//! `message_id`, and the activity schedule were computed once by
-//! [`AgentPlatform::run`] and are recorded in the workflow's Event History.
+//! [`AgentLoopInput`] and executes activities. The loop itself is a state
+//! machine ([`AgentLoopMachine`]) whose pure transition is applied to the
+//! result of each activity. Message IDs use Temporal's workflow time and
+//! random generator, with a workflow-state monotonic ULID cursor; they never
+//! use wall-clock time or process randomness. `agent_id`, `session_id`, the
+//! schedules, retry defaults, and turn limit were computed once by
+//! [`AgentPlatform::run`] and are recorded in Event History.
 //!
-//! The workflow type name and the activity name are history contracts. Renaming
-//! them, reordering commands, or changing the input shape requires Temporal's
-//! patching support for executions that are still open.
+//! # History contract
 //!
-//! The loop ends after the preamble for now. Conversation turns will be added
-//! later through signals and updates, which do not change how `run` starts the
-//! workflow.
+//! The preamble activity stores the system message in its own partition. The
+//! completion activity reads the active conversation partition, so every
+//! request carries the preamble once followed by the stored turns. A turn
+//! returns only the projection of its final message; the raw rig message stays
+//! in storage and is referenced by identifier, which keeps the Event History
+//! small. A turn is always final: a response that requests tools fails the
+//! activity instead of scheduling another round.
 //!
 //! The client can start one workflow per configured agent or select agent IDs
 //! explicitly. Every workflow receives a newly generated session ID, but the
@@ -26,13 +31,7 @@
 //! scheduled commands in Event History. Activity business configuration,
 //! agent runtimes, and log storage are reconstructed on the worker instead.
 //! A start failure leaves any workflows already started running under
-//! Temporal's lifecycle management. The loop currently ends after writing
-//! the preamble; future conversation input will arrive through Temporal
-//! signals and updates.
-//!
-//! The client starts workflows using the platform's task queue; the matching
-//! [`crate::agent::Worker`] polls that queue and owns the activity
-//! registrations and dependencies.
+//! Temporal's lifecycle management.
 
 #![expect(
   unreachable_pub,
@@ -43,7 +42,10 @@
             workflow module"
 )]
 
-use std::{fmt, time::Duration};
+use std::{
+  fmt,
+  time::{Duration, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use temporalio_client::{
@@ -51,37 +53,58 @@ use temporalio_client::{
   WorkflowIdConflictPolicy, WorkflowStartOptions,
 };
 use temporalio_sdk::{
-  ActivityCloseTimeouts, ActivityOptions, WorkflowContext, WorkflowContextView,
-  WorkflowResult,
+  ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, WorkflowContext,
+  WorkflowContextView, WorkflowResult,
   workflows::{workflow, workflow_methods},
 };
 use temporalio_workflow::common::HasWorkflowDefinition;
 use tracing::Instrument as _;
+use ulid::Ulid;
 
 use crate::{
   agent::{
-    Agent,
-    activities::preamble::{LogPreambleInput, PreambleActivities},
+    Agent, AgentFailure, AgentResult, AgentStatus, FailureStage,
+    activities::{
+      llm::LlmActivities,
+      preamble::{LogPreambleInput, PreambleActivities},
+    },
     error::WorkflowError,
+    machine::{
+      AgentEvent, AgentLoopMachine, LoopAction, trace_failure, trace_stop,
+      trace_transition,
+    },
     platform::AgentPlatform,
     runtime_config::{
-      ActivitySchedule, IdConflictPolicy, RetryConfig, WorkflowConfig,
+      ActivitySchedule, DEFAULT_MAX_TURNS, IdConflictPolicy, LlmSettings,
+      ResolvedRetry, RetryConfig, WorkflowConfig, resolve_retry,
     },
   },
-  identity::{AgentId, SessionId, generate_id},
+  identity::{AgentId, SessionId, generate_id, next_ulid},
 };
 
 /// Input of the agent-loop workflow.
 ///
 /// Every field is deterministic and was computed by the client. Temporal
 /// records them in the `WorkflowExecutionStarted` event, so a replay does not
-/// recompute anything.
+/// recompute anything. Fields added after the first release carry
+/// `#[serde(default)]` so an old history still deserializes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AgentLoopInput {
   agent_id: AgentId,
   session_id: SessionId,
   preamble_schedule: ActivitySchedule,
+  #[serde(default)]
+  llm: LlmSettings,
+  #[serde(default = "default_max_turns", alias = "max_iterations")]
+  max_turns: u32,
+  #[serde(default)]
+  default_retry: RetryConfig,
+}
+
+/// Turn limit an old workflow input falls back to.
+const fn default_max_turns() -> u32 {
+  DEFAULT_MAX_TURNS
 }
 
 impl AgentLoopInput {
@@ -90,11 +113,17 @@ impl AgentLoopInput {
     agent_id: AgentId,
     session_id: SessionId,
     preamble_schedule: ActivitySchedule,
+    llm: LlmSettings,
+    max_turns: u32,
+    default_retry: RetryConfig,
   ) -> Self {
     Self {
       agent_id,
       session_id,
       preamble_schedule,
+      llm,
+      max_turns,
+      default_retry,
     }
   }
 }
@@ -103,52 +132,182 @@ impl AgentLoopInput {
 #[workflow]
 #[derive(Debug)]
 pub struct AgentLoop {
-  agent_id: AgentId,
-  session_id: SessionId,
+  machine: AgentLoopMachine,
   preamble_schedule: ActivitySchedule,
+  llm: LlmSettings,
+  default_retry: RetryConfig,
+  message_ids: WorkflowMessageIdGenerator,
+}
+
+/// Monotonic ULID state shared by every message stored by this workflow.
+#[derive(Debug, Default)]
+struct WorkflowMessageIdGenerator {
+  last: Option<Ulid>,
+}
+
+impl WorkflowMessageIdGenerator {
+  /// Generates and remembers the next message ID.
+  fn next(&mut self, now_ms: u64, entropy: u128) -> Option<String> {
+    let id = next_ulid(self.last, now_ms, entropy)?;
+    self.last = Some(id);
+    Some(id.to_string())
+  }
 }
 
 #[workflow_methods]
 impl AgentLoop {
   /// Reconstructs the workflow state from its recorded input.
   #[init]
-  pub fn new(_ctx: &WorkflowContextView, input: AgentLoopInput) -> Self {
+  pub fn new(ctx: &WorkflowContextView, input: AgentLoopInput) -> Self {
+    let machine = AgentLoopMachine::new(
+      input.agent_id,
+      input.session_id,
+      ctx.run_id().to_owned(),
+      0,
+      input.max_turns,
+    );
+
     Self {
-      agent_id: input.agent_id,
-      session_id: input.session_id,
+      machine,
       preamble_schedule: input.preamble_schedule,
+      llm: input.llm,
+      default_retry: input.default_retry,
+      message_ids: WorkflowMessageIdGenerator::default(),
     }
   }
 
-  /// Stores the agent preamble and ends the current phase.
+  /// Stores the preamble, runs completion turns, and returns the result.
   ///
-  /// The strings and the schedule are cloned out of the state because the
-  /// borrow cannot cross the activity await; the schedule is a small owned
-  /// value.
-  ///
-  /// # Errors
-  ///
-  /// Returns the activity error when the preamble cannot be stored after the
-  /// configured retries.
+  /// Activity failures are applied as `Failed` events instead of propagating
+  /// with `?`, so the machine always produces an [`AgentResult`].
   #[run]
-  pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-    let (agent_id, session_id, schedule) = ctx.state(|state| {
-      (
-        state.agent_id.clone(),
-        state.session_id.clone(),
-        state.preamble_schedule.clone(),
-      )
-    });
+  pub async fn run(
+    ctx: &mut WorkflowContext<Self>,
+  ) -> WorkflowResult<AgentResult> {
+    loop {
+      let action = ctx.state_mut(|state| state.machine.next_action());
+      match action {
+        LoopAction::Transition(event) => {
+          let transition = ctx.state_mut(|state| state.machine.apply(event));
+          if !ctx.is_replaying() {
+            ctx.state(|state| {
+              trace_transition(&state.machine.trace_context(), &transition);
+            });
+          }
+        }
+        LoopAction::StorePreamble => {
+          let message_id = next_workflow_message_id(ctx)?;
+          let (input, schedule, default_retry) = ctx.state(|state| {
+            let machine = &state.machine;
+            (
+              LogPreambleInput::new(
+                machine.agent_id().to_owned(),
+                machine.session_id().to_owned(),
+                machine.run_id().to_owned(),
+                message_id,
+              ),
+              state.preamble_schedule.clone(),
+              state.default_retry.clone(),
+            )
+          });
+          let max_attempts =
+            resolve_retry(schedule.retry(), &default_retry).maximum_attempts;
+          let result = ctx
+            .execute_activity(
+              PreambleActivities::log_preamble,
+              input,
+              activity_options(&schedule, &default_retry, None),
+            )
+            .await;
+          let event = match result {
+            Ok(()) => AgentEvent::PreambleStored,
+            Err(error) => AgentEvent::Failed(AgentFailure {
+              stage: FailureStage::Preamble,
+              cause: error.to_string(),
+              max_attempts: Some(max_attempts),
+            }),
+          };
+          apply_traced(ctx, event);
+        }
+        LoopAction::CallLlm => {
+          let message_id = next_workflow_message_id(ctx)?;
+          let input = ctx.state(|state| state.machine.turn_input(message_id));
+          let (schedule, default_retry, heartbeat) = ctx.state(|state| {
+            (
+              state.llm.schedule().clone(),
+              state.default_retry.clone(),
+              Duration::from_millis(state.llm.heartbeat_timeout_ms()),
+            )
+          });
+          let max_attempts =
+            resolve_retry(schedule.retry(), &default_retry).maximum_attempts;
+          let result = ctx
+            .execute_activity(
+              LlmActivities::call_llm,
+              input,
+              activity_options(&schedule, &default_retry, Some(heartbeat)),
+            )
+            .await;
+          let event = match result {
+            Ok(output) => AgentEvent::LlmDone(output),
+            Err(error) => AgentEvent::Failed(AgentFailure {
+              stage: FailureStage::Llm,
+              cause: error.to_string(),
+              max_attempts: Some(max_attempts),
+            }),
+          };
+          apply_traced(ctx, event);
+        }
+        LoopAction::Finish(result) => {
+          if !ctx.is_replaying() {
+            ctx.state(|state| {
+              let trace = state.machine.trace_context();
+              if result.status == AgentStatus::Stopped {
+                trace_stop(&trace, &result);
+              }
+              if let Some(failure) = &result.failure {
+                trace_failure(&trace, failure);
+              }
+            });
+          }
+          return Ok(result);
+        }
+      }
+    }
+  }
+}
 
+/// Generates a storage message ID from Temporal's replay-safe sources.
+fn next_workflow_message_id(
+  ctx: &mut WorkflowContext<AgentLoop>,
+) -> WorkflowResult<String> {
+  let workflow_time = ctx.workflow_time().ok_or_else(|| {
+    ApplicationFailure::new("Temporal workflow time is unavailable")
+  })?;
+  let now_ms = workflow_time
+    .duration_since(UNIX_EPOCH)
+    .map_err(|_| ApplicationFailure::new("workflow time predates Unix epoch"))?
+    .as_millis();
+  let now_ms = u64::try_from(now_ms)
+    .map_err(|_| ApplicationFailure::new("workflow time exceeds ULID range"))?;
+  let entropy = ctx.random::<u128>();
+
+  Ok(
     ctx
-      .execute_activity(
-        PreambleActivities::log_preamble,
-        LogPreambleInput::new(agent_id, session_id),
-        activity_options(&schedule),
-      )
-      .await?;
+      .state_mut(|state| state.message_ids.next(now_ms, entropy))
+      .ok_or_else(|| {
+        ApplicationFailure::new("message ID ULID space exhausted")
+      })?,
+  )
+}
 
-    Ok(())
+/// Applies `event` and traces the resulting transition unless replaying.
+fn apply_traced(ctx: &mut WorkflowContext<AgentLoop>, event: AgentEvent) {
+  let transition = ctx.state_mut(|state| state.machine.apply(event));
+  if !ctx.is_replaying() {
+    ctx.state(|state| {
+      trace_transition(&state.machine.trace_context(), &transition);
+    });
   }
 }
 
@@ -178,7 +337,7 @@ impl StartedAgentLoop {
   ///
   /// [`WorkflowError::Result`] when the execution fails, is cancelled, or is
   /// terminated.
-  pub async fn result(&self) -> Result<(), WorkflowError> {
+  pub async fn result(&self) -> Result<AgentResult, WorkflowError> {
     self
       .handle
       .get_result(WorkflowGetResultOptions::default())
@@ -264,16 +423,21 @@ impl AgentPlatform {
     }
 
     let workflow = config.workflow();
-    let schedule = config.activities().preamble().schedule();
+    let activities = config.activities();
+    let schedule = activities.preamble().schedule();
     let mut started = Vec::with_capacity(agents.len());
 
     for agent in agents {
       let agent_id = agent.id().to_owned();
       let session_id = generate_id();
+      let max_turns = agent.max_turns().unwrap_or_else(|| workflow.max_turns());
       let input = AgentLoopInput::new(
         agent_id.clone(),
         session_id.clone(),
         schedule.clone(),
+        activities.llm().clone(),
+        max_turns,
+        activities.default_retry().clone(),
       );
       let span = tracing::info_span!(
         "start_agent_loop",
@@ -332,8 +496,16 @@ fn select_agents<'a>(
     .collect()
 }
 
-/// Builds the activity options from the recorded schedule.
-fn activity_options(schedule: &ActivitySchedule) -> ActivityOptions {
+/// Builds the activity options for one activity.
+///
+/// The retry policy is resolved field by field from the activity overrides,
+/// the platform defaults, and the type default. `heartbeat` is set only for
+/// activities that heartbeat.
+fn activity_options(
+  schedule: &ActivitySchedule,
+  default_retry: &RetryConfig,
+  heartbeat: Option<Duration>,
+) -> ActivityOptions {
   let start_to_close =
     Duration::from_millis(schedule.start_to_close_timeout_ms());
   let close_timeouts = schedule.schedule_to_close_timeout_ms().map_or_else(
@@ -343,20 +515,22 @@ fn activity_options(schedule: &ActivitySchedule) -> ActivityOptions {
       start_to_close,
     },
   );
+  let retry = resolve_retry(schedule.retry(), default_retry);
 
   ActivityOptions::with_close_timeouts(close_timeouts)
-    .retry_policy(retry_policy(schedule.retry()))
+    .retry_policy(retry_policy(&retry))
+    .maybe_heartbeat_timeout(heartbeat)
     .build()
 }
 
-/// Converts the recorded retry configuration into a Temporal policy.
-fn retry_policy(config: &RetryConfig) -> RetryPolicy {
+/// Converts the resolved retry configuration into a Temporal policy.
+fn retry_policy(config: &ResolvedRetry) -> RetryPolicy {
   RetryPolicy::builder()
-    .maximum_attempts(config.maximum_attempts())
-    .initial_interval(Duration::from_millis(config.initial_interval_ms()))
-    .backoff_coefficient(config.backoff_coefficient())
+    .maximum_attempts(config.maximum_attempts)
+    .initial_interval(Duration::from_millis(config.initial_interval_ms))
+    .backoff_coefficient(config.backoff_coefficient)
     .maybe_maximum_interval(
-      config.maximum_interval_ms().map(Duration::from_millis),
+      config.maximum_interval_ms.map(Duration::from_millis),
     )
     .build()
 }
@@ -390,8 +564,13 @@ const fn conflict_policy(policy: IdConflictPolicy) -> WorkflowIdConflictPolicy {
 
 #[cfg(test)]
 mod tests {
+  use rstest::rstest;
+
   use super::*;
   use crate::agent::AgentBuilder;
+  use crate::agent::runtime_config::{
+    ActivityScheduleBuilder, LlmSettingsBuilder, RetryConfigBuilder,
+  };
 
   fn test_agent(id: &str) -> Agent {
     AgentBuilder::default()
@@ -407,12 +586,29 @@ mod tests {
       "agent-a".to_owned(),
       "session-1".to_owned(),
       ActivitySchedule::default(),
+      LlmSettings::default(),
+      3,
+      RetryConfig::default(),
     );
     let serialized = serde_json::to_value(&input).expect("input serializes");
     let restored: AgentLoopInput =
       serde_json::from_value(serialized).expect("input deserializes");
 
     assert_eq!(restored, input);
+  }
+
+  #[test]
+  fn old_input_without_new_fields_uses_defaults() {
+    let input = serde_json::from_value::<AgentLoopInput>(serde_json::json!({
+      "agent_id": "agent-a",
+      "session_id": "session-1",
+      "preamble_schedule": {}
+    }))
+    .expect("old histories still deserialize");
+
+    assert_eq!(input.max_turns, 16);
+    assert_eq!(input.llm, LlmSettings::default());
+    assert_eq!(input.default_retry, RetryConfig::default());
   }
 
   #[test]
@@ -444,21 +640,92 @@ mod tests {
 
   #[test]
   fn schedule_options_expose_timeouts_and_retry() {
-    let options = activity_options(&ActivitySchedule::default());
+    let options = activity_options(
+      &ActivitySchedule::default(),
+      &RetryConfig::default(),
+      None,
+    );
 
     assert_eq!(
       options.close_timeouts.start_to_close(),
       Some(Duration::from_secs(30))
     );
+    assert_eq!(options.heartbeat_timeout, None);
     let policy = options
       .retry_policy
-      .expect("the default schedule sets a retry policy");
+      .expect("the resolved retry sets a policy");
     assert_eq!(policy.maximum_attempts(), 5);
     assert_eq!(policy.initial_interval(), Duration::from_millis(100));
     assert_eq!(policy.backoff_coefficient(), 2.0);
     assert_eq!(
       policy.maximum_interval(),
       Some(Duration::from_millis(10_000))
+    );
+  }
+
+  #[test]
+  fn llm_options_merge_retry_field_by_field() {
+    let default_retry = RetryConfigBuilder::default()
+      .initial_interval_ms(500)
+      .maximum_interval_ms(Some(30_000))
+      .build()
+      .expect("no required fields");
+    let llm = LlmSettingsBuilder::default()
+      .schedule(
+        ActivityScheduleBuilder::default()
+          .start_to_close_timeout_ms(120_000)
+          .retry(
+            RetryConfigBuilder::default()
+              .maximum_attempts(2)
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .heartbeat_timeout_ms(5_000)
+      .build()
+      .expect("no required fields");
+
+    let options = activity_options(
+      llm.schedule(),
+      &default_retry,
+      Some(Duration::from_millis(llm.heartbeat_timeout_ms())),
+    );
+
+    assert_eq!(
+      options.close_timeouts.start_to_close(),
+      Some(Duration::from_secs(120))
+    );
+    assert_eq!(options.heartbeat_timeout, Some(Duration::from_secs(5)));
+    let policy = options
+      .retry_policy
+      .expect("the resolved retry sets a policy");
+    assert_eq!(policy.maximum_attempts(), 2);
+    assert_eq!(policy.initial_interval(), Duration::from_millis(500));
+    assert_eq!(policy.backoff_coefficient(), 2.0);
+    assert_eq!(policy.maximum_interval(), Some(Duration::from_secs(30)));
+  }
+
+  #[rstest]
+  #[case(Some(4), 4)]
+  #[case(None, 16)]
+  fn agent_iteration_limit_overrides_the_platform_default(
+    #[case] agent_limit: Option<u32>,
+    #[case] expected: u32,
+  ) {
+    let mut builder = AgentBuilder::default();
+    builder.id("agent".to_owned());
+    builder.instructions("instructions".to_owned());
+    if let Some(limit) = agent_limit {
+      builder.max_turns(limit);
+    }
+    let agent = builder.build().expect("agent fields are valid");
+    let workflow = WorkflowConfig::default();
+
+    assert_eq!(
+      agent.max_turns().unwrap_or_else(|| workflow.max_turns()),
+      expected
     );
   }
 }

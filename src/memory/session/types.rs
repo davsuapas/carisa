@@ -7,10 +7,15 @@
 //! valid and the provider's prefix cache warm. Stripping them would make rig
 //! rebuild the turn from its canonical fields, changing the request prefix.
 //!
-//! [`LogMessage`] adds the identity a storage backend needs (a ULID, the
+//! [`LogMessage`] adds the identity a storage backend needs (a message ID, the
 //! owning agent and session, a timestamp) and an [`Etiqueta`] that marks the
 //! two records the session machinery writes on its own: the preamble and the
-//! condensation summary. Everything else is part of the conversation.
+//! condensation summary. Workflow activities supply monotonic ULIDs;
+//! convenience constructors remain available for non-workflow uses.
+//! Assistant records may also carry the serialized activity result so an
+//! activity retry can return the stored result without calling the model
+//! again.
+//! Everything else is part of the conversation.
 //!
 //! Reading a session returns the stored messages as they are; converting them
 //! to a request ([`rig_core::completion::CompletionRequest`]) lets rig validate
@@ -40,6 +45,54 @@ pub const RIG_CORE_VERSION: &str = "0.46";
 pub type MessageId = String;
 /// Timestamp expressed as milliseconds since the Unix epoch.
 pub type TimestampMillis = i64;
+
+/// Result of attempting to append one message.
+///
+/// The storage backend determines this atomically with the insert, allowing
+/// callers to avoid reading the message back unless another append already
+/// stored it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AppendOutcome {
+  /// This call created the record.
+  Inserted {
+    /// Identifier of the message that was appended.
+    message_id: MessageId,
+  },
+  /// The identifier already existed, so its record was left unchanged.
+  AlreadyPresent {
+    /// Identifier of the existing message.
+    message_id: MessageId,
+  },
+}
+
+impl AppendOutcome {
+  /// Creates the outcome for a newly inserted message.
+  #[must_use]
+  pub fn inserted(message_id: impl Into<MessageId>) -> Self {
+    Self::Inserted {
+      message_id: message_id.into(),
+    }
+  }
+
+  /// Creates the outcome for a message whose identifier already existed.
+  #[must_use]
+  pub fn already_present(message_id: impl Into<MessageId>) -> Self {
+    Self::AlreadyPresent {
+      message_id: message_id.into(),
+    }
+  }
+
+  /// Returns the identifier of the message passed to the append operation.
+  #[must_use]
+  pub fn message_id(&self) -> &str {
+    match self {
+      Self::Inserted { message_id } | Self::AlreadyPresent { message_id } => {
+        message_id
+      }
+    }
+  }
+}
 
 /// Message in the representation used by a storage backend.
 ///
@@ -99,6 +152,9 @@ pub struct LogMessage {
   pub etiqueta: Etiqueta,
   /// Message sent to, or produced by, the completion model.
   pub message: Arc<Message>,
+  /// Completion result needed to recover an activity after its storage write.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) completion_output: Option<String>,
 }
 
 impl LogMessage {
@@ -106,6 +162,33 @@ impl LogMessage {
   #[must_use]
   pub fn new(agent_id: &str, session_id: &str, message: Message) -> Self {
     Self::labeled(agent_id, session_id, Etiqueta::None, Arc::new(message))
+  }
+
+  /// A conversation message with an identifier supplied by the workflow.
+  pub(crate) fn new_with_id(
+    agent_id: &str,
+    session_id: &str,
+    message: Message,
+    id: impl Into<MessageId>,
+  ) -> Self {
+    Self::labeled_with_id(
+      id.into(),
+      agent_id,
+      session_id,
+      Etiqueta::None,
+      Arc::new(message),
+    )
+  }
+
+  /// Attaches the serialized activity output for idempotent recovery.
+  pub(crate) fn with_completion_output(mut self, output: String) -> Self {
+    self.completion_output = Some(output);
+    self
+  }
+
+  /// Returns the saved completion result, when one was persisted.
+  pub(crate) fn completion_output(&self) -> Option<&str> {
+    self.completion_output.as_deref()
   }
 
   /// Stores an existing Rig system message as the session preamble.
@@ -118,10 +201,23 @@ impl LogMessage {
     session_id: &str,
     message: impl Into<Arc<Message>>,
   ) -> Self {
-    let mut log =
-      Self::labeled(agent_id, session_id, Etiqueta::Preamble, message.into());
-    log.id = format!("preamble:{agent_id}:{session_id}");
-    log
+    Self::labeled(agent_id, session_id, Etiqueta::Preamble, message.into())
+  }
+
+  /// Stores a preamble with an identifier supplied by the workflow.
+  pub(crate) fn preamble_with_id(
+    agent_id: &str,
+    session_id: &str,
+    message: impl Into<Arc<Message>>,
+    id: impl Into<MessageId>,
+  ) -> Self {
+    Self::labeled_with_id(
+      id.into(),
+      agent_id,
+      session_id,
+      Etiqueta::Preamble,
+      message.into(),
+    )
   }
 
   /// A condensation summary, stored as a user message.
@@ -154,14 +250,31 @@ impl LogMessage {
     etiqueta: Etiqueta,
     message: Arc<Message>,
   ) -> Self {
+    Self::labeled_with_id(
+      generate_id(),
+      agent_id,
+      session_id,
+      etiqueta,
+      message,
+    )
+  }
+
+  fn labeled_with_id(
+    id: MessageId,
+    agent_id: &str,
+    session_id: &str,
+    etiqueta: Etiqueta,
+    message: Arc<Message>,
+  ) -> Self {
     Self {
-      id: generate_id(),
+      id,
       agent_id: agent_id.to_owned(),
       agent_nickname: String::new(),
       session_id: session_id.to_owned(),
       timestamp: now_millis(),
       etiqueta,
       message,
+      completion_output: None,
     }
   }
 
@@ -184,6 +297,7 @@ impl LogMessage {
       timestamp,
       etiqueta,
       message: Arc::new(message),
+      completion_output: None,
     }
   }
 }
@@ -272,6 +386,31 @@ mod tests {
     };
     let block = turn.content.first().expect("one block should exist");
     assert_eq!(block.native_item(), Some(&provider_item()));
+  }
+
+  #[test]
+  fn new_with_id_uses_the_workflow_identifier() {
+    let log = LogMessage::new_with_id(
+      "agent",
+      "session",
+      Message::user("hi"),
+      "01JGFJJZ00AAAAAAAAAAAAAAAA",
+    );
+
+    assert_eq!(log.id, "01JGFJJZ00AAAAAAAAAAAAAAAA");
+  }
+
+  #[test]
+  fn preamble_with_id_uses_the_workflow_identifier() {
+    let log = LogMessage::preamble_with_id(
+      "agent",
+      "session",
+      Message::system("system prompt"),
+      "01JGFJJZ00AAAAAAAAAAAAAAAA",
+    );
+
+    assert_eq!(log.id, "01JGFJJZ00AAAAAAAAAAAAAAAA");
+    assert_eq!(log.etiqueta, Etiqueta::Preamble);
   }
 
   #[test]

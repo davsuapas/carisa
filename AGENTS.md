@@ -1,3 +1,5 @@
+Pay particular attention to the text in bold, marked with asterisks (**text**)
+
 # Before writing code
 
 - If the plan is ambiguous or violates a rule here, ask the user. Do not resolve it yourself.
@@ -13,14 +15,22 @@
 
 - Read root module header comments first to rule out irrelevant submodules.
 - Drill into submodule headers only when unsure or when that is the target.
-- If language-server tools exist, use usages `go-to-definition`, `document-symbols` for types and symbols instead of text search.
+
+# Research dependencies
+
+- A. Local source: preferred; it is the exact version the project uses. Examples with rig:
+```bash
+ls -d ~/.cargo/registry/src/index.crates.io-*/rig-core-*       # the hash suffix varies; pick the version in Cargo.lock
+grep -rn "pub fn stream" ~/.cargo/registry/src/index.crates.io-*/rig-core-0.47*/src   # example search
+```
+Read the real signatures, doc comments, `tests.rs` and `examples/` there. 
+- B. Internet: When the local source is missing or you don't understand it.
 
 # Project structure
 
-- `agent/`: config, builders, workflow loop, activity.
+- `agent/`: config, builders, workflow loop (state machine), activity.
 - `memory/session/`: Redis storage, conversation messages, streaming.
 - `skill/`: builders, manager.
-- `telemetry/`: traces by `agentid` and `messageid` (sink, storage).
 - `identity`: shared identifiers.
 
 # Performance and memory
@@ -29,19 +39,19 @@ This section outranks style and brevity.
 
 ## Clones
 
-- Never add `.clone()` just to silence the borrow checker.
+- **Never add `.clone()` just to silence the borrow checker**.
 - Try in this order:
   1. Reorder operations so the borrow ends earlier.
   2. Extract only the needed scalar (`usize`, `bool`, `f64`) before mutating.
   3. Use `mem::take`, `mem::replace`, or `mem::swap`.
   4. Delimit the borrow with `{}`.
   5. Split the struct into independent fields.
-  6. Use `.clone()` last, only if cost is acceptable and no reasonable alternative exists.
+  6. **Use `.clone()` last, only if cost is acceptable and no reasonable alternative exists**.
 - If you write `.clone()`, justify why options 1–5 do not apply.
 
 ## `Cow<B>`
 
-- Use `Cow<str>` / `Cow<[T]>` when a function may return borrowed or owned data depending on a condition.
+- **Use `Cow<str>` / `Cow<[T]>` when a function may return borrowed or owned data depending on a condition**.
 - Signal: one `if` branch calls `.to_string()` / `.to_owned()` and the other returns data as-is.
 
 ## Iterators
@@ -53,7 +63,7 @@ This section outranks style and brevity.
 
 ## Signatures and types
 
-- Parameters: most generic borrowed type possible: `&str` over `&String`, `&[T]` over `&Vec<T>`, `&T` over `&Box<T>`.
+- **Parameters: most generic borrowed type possible: `&str` over `&String`, `&[T]` over `&Vec<T>`, `&T` over `&Box<T>`**.
 - Structs: use owned types (`String`, `Vec<T>`).
 - Return `&str` / `&[T]` only if the slice belongs to already borrowed data; return owned data for new values.
 - If a function takes `&mut T` but is conceptually `T → T` or `&T → NewT`, return the result instead of mutating in place.
@@ -61,7 +71,7 @@ This section outranks style and brevity.
 ## Data structures and allocation
 
 - Choose by access pattern: frequent key lookup → `HashMap` / `BTreeMap`, not linear search over `Vec`.
-- Avoid reallocations when final size is known: `Vec::with_capacity`, `String::with_capacity`.
+- **Avoid reallocations when final size is known: `Vec::with_capacity`, `String::with_capacity`**.
 - Do not optimize without an identified bottleneck.
 - Clone / `Cow` / iterator / signature rules are basic hygiene, not speculative optimization.
 
@@ -92,7 +102,7 @@ This section outranks style and brevity.
 
 # Pattern selection
 
-- Compile-time variants → `enum` + exhaustive `match`.
+- **Compile-time variants → `enum` + exhaustive `match`**.
 - Open-ended variants / plugins / external types → `Box<dyn Trait>`.
 - Stateless interchangeable algorithm → closure / fn pointer.
 - Stateful interchangeable algorithm → generic `impl Trait` or `Box<dyn Trait>`.
@@ -130,9 +140,9 @@ This section outranks style and brevity.
 - Private items: document only when logic is not obvious.
 - Any code change requires reviewing/updating its doc comment and, if module responsibility changed, its header.
 - `//` comments explain **why**, never **what**; if the what needs explanation, rename.
-- Document so future engineers and agents understand the system without reading the code.
+- **Document so future engineers and agents understand the system without reading the code**.
 - Module files need comprehensive documentation, preferably with examples.
-- Root module files should document only how other modules or public API consumers use the module, plus its important decisions. Put implementation details and internal behavior in the documentation of the submodule that owns them.
+- **Root module files should document only how other modules or public API consumers use the module, plus its important decisions. Put implementation details and internal behavior in the documentation of the submodule that owns them**.
 - Module files must record the important design decisions made in that module: what was chosen, why, and which alternatives were discarded. Update them whenever a decision is made or changed.
 - General format:
   - First line: concise description of the crate purpose.
@@ -147,7 +157,7 @@ This section outranks style and brevity.
 - Mandatory edge cases: empty collections, nulls/absent values, exact range boundaries, empty vs whitespace-only strings, overflow
   if applicable, concurrency if shared state exists.
 - Arrange/Act/Assert without mixing; tests independent of execution order.
-- Multiple cases of the same function/behavior → a single parameterized test with `rstest` (`#[case]`); don't write a separate `# [test]` per case.
+- **Multiple cases of the same function/behavior → a single parameterized test with `rstest` (`#[case]`); don't write a separate `# [test]` per case**.
 - Mock only system boundaries (network, disk, time, external services). Do not mock internal logic; separate logic and side effects first if needed.
 - Do not test trivial getters/setters, generated code, or third-party libraries.
 

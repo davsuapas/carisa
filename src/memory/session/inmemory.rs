@@ -1,4 +1,9 @@
 //! Storage doubles available only while testing.
+//!
+//! [`InMemoryLogStorage`] mirrors the Redis partitions: the preamble lives in
+//! partition `0`, conversation messages in the last partition, and a
+//! condensation opens a new one. `history` only reads the active conversation
+//! partition, so it never returns the preamble.
 
 use std::{
   collections::HashMap,
@@ -11,7 +16,7 @@ use rig_core::completion::Message;
 use super::{
   error::LogError,
   storage::{ColdStorage, LogStorage, SessionMetaStore},
-  types::{Etiqueta, LogMessage, MessageId, SessionMeta, StoredLogMessage},
+  types::{AppendOutcome, Etiqueta, LogMessage, SessionMeta, StoredLogMessage},
 };
 
 type SessionKey = (String, String);
@@ -44,10 +49,10 @@ impl LogStorage for InMemoryLogStorage {
     _agent_id: &str,
     _session_id: &str,
     messages: Vec<LogMessage>,
-  ) -> Result<Vec<MessageId>, LogError> {
-    let ids = messages.iter().map(|message| message.id.clone()).collect();
+  ) -> Result<Vec<AppendOutcome>, LogError> {
+    let mut outcomes = Vec::with_capacity(messages.len());
     if messages.is_empty() {
-      return Ok(ids);
+      return Ok(outcomes);
     }
 
     let key = session_key(_agent_id, _session_id);
@@ -57,26 +62,81 @@ impl LogStorage for InMemoryLogStorage {
     let partitions = stored.entry(key).or_default();
 
     for message in messages {
+      let message_id = message.id.clone();
       let duplicate = partitions.iter().any(|partition| {
-        partition.iter().any(|stored| stored.id == message.id)
+        partition.iter().any(|stored| stored.id == message_id)
       });
       if duplicate {
+        outcomes.push(AppendOutcome::AlreadyPresent { message_id });
         continue;
       }
 
-      let is_condensation = message.etiqueta == Etiqueta::Condensation;
-      if is_condensation || partitions.is_empty() {
-        partitions.push(Vec::new());
+      match message.etiqueta {
+        // Redis keeps the preamble alone in partition 0, ahead of any
+        // conversation. Insert that partition when the conversation was
+        // appended first.
+        Etiqueta::Preamble => {
+          let needs_partition = partitions.first().is_none_or(|partition| {
+            partition
+              .iter()
+              .any(|stored| stored.etiqueta != Etiqueta::Preamble)
+          });
+          if needs_partition {
+            partitions.insert(0, Vec::new());
+          }
+          let partition =
+            partitions.first_mut().ok_or_else(|| LogError::Internal {
+              message: "preamble has no partition".to_owned(),
+            })?;
+          partition.push(message);
+        }
+        // A condensation closes the current partition and opens the next
+        // one, whose first entry is the summary.
+        Etiqueta::Condensation => partitions.push(vec![message]),
+        // Conversation messages share the last partition unless it holds
+        // only the preamble or does not exist yet.
+        Etiqueta::None => {
+          let needs_partition = partitions.last().is_none_or(|partition| {
+            partition
+              .iter()
+              .all(|stored| stored.etiqueta == Etiqueta::Preamble)
+          });
+          if needs_partition {
+            partitions.push(Vec::new());
+          }
+          let partition =
+            partitions.last_mut().ok_or_else(|| LogError::Internal {
+              message: "active session has no partition".to_owned(),
+            })?;
+          partition.push(message);
+        }
       }
-      let partition =
-        partitions.last_mut().ok_or_else(|| LogError::Internal {
-          message: "active session has no partition".to_owned(),
-        })?;
-      partition.push(message);
+      outcomes.push(AppendOutcome::Inserted { message_id });
     }
 
     drop(stored);
-    Ok(ids)
+    Ok(outcomes)
+  }
+
+  async fn find_active_message(
+    &self,
+    agent_id: &str,
+    session_id: &str,
+    message_id: &str,
+  ) -> Result<Option<LogMessage>, LogError> {
+    let key = session_key(agent_id, session_id);
+    let stored = self.messages.lock().map_err(|_| LogError::Internal {
+      message: "message lock poisoned".to_owned(),
+    })?;
+    Ok(
+      stored
+        .get(&key)
+        .and_then(|partitions| partitions.last())
+        .and_then(|partition| {
+          partition.iter().find(|message| message.id == message_id)
+        })
+        .cloned(),
+    )
   }
 
   async fn history(
@@ -91,6 +151,11 @@ impl LogStorage for InMemoryLogStorage {
     let messages = stored
       .get(&key)
       .and_then(|partitions| partitions.last())
+      .filter(|partition| {
+        partition
+          .iter()
+          .any(|log| log.etiqueta != Etiqueta::Preamble)
+      })
       .cloned()
       .unwrap_or_default();
     drop(stored);
@@ -320,6 +385,18 @@ mod tests {
     )
   }
 
+  fn preamble(id: &str) -> LogMessage {
+    LogMessage::with_id(
+      id,
+      "agent",
+      "Agent",
+      "session",
+      1,
+      Etiqueta::Preamble,
+      Message::system("system prompt"),
+    )
+  }
+
   #[tokio::test]
   async fn log_storage_preserves_order() {
     let storage = InMemoryLogStorage::new();
@@ -350,21 +427,117 @@ mod tests {
   #[tokio::test]
   async fn append_is_idempotent_by_message_id() {
     let storage = InMemoryLogStorage::new();
-    storage
+    let first = storage
       .append("agent", "session", vec![message("one")])
       .await
       .expect("first append should work");
-    storage
+    let retry = storage
       .append("agent", "session", vec![message("one")])
       .await
       .expect("retried append should work");
 
+    assert_eq!(
+      first,
+      vec![AppendOutcome::Inserted {
+        message_id: "one".to_owned()
+      }]
+    );
+    assert_eq!(
+      retry,
+      vec![AppendOutcome::AlreadyPresent {
+        message_id: "one".to_owned()
+      }]
+    );
     assert_eq!(
       storage
         .history("agent", "session")
         .await
         .expect("history should work"),
       vec![Message::user("one")]
+    );
+  }
+
+  #[tokio::test]
+  async fn history_excludes_the_preamble() {
+    let storage = InMemoryLogStorage::new();
+    storage
+      .append("agent", "session", vec![preamble("preamble")])
+      .await
+      .expect("preamble append should work");
+    storage
+      .append("agent", "session", vec![message("one")])
+      .await
+      .expect("conversation append should work");
+
+    let history = storage
+      .history("agent", "session")
+      .await
+      .expect("history should work");
+
+    assert_eq!(history, vec![Message::user("one")]);
+  }
+
+  #[tokio::test]
+  async fn preamble_appended_after_conversation_opens_partition_zero() {
+    let storage = InMemoryLogStorage::new();
+    storage
+      .append("agent", "session", vec![message("one")])
+      .await
+      .expect("conversation append should work");
+    storage
+      .append("agent", "session", vec![preamble("preamble")])
+      .await
+      .expect("preamble append should work");
+
+    let first = storage
+      .drain_next_batch("agent", "session", 0)
+      .await
+      .expect("first batch should work");
+    assert_eq!(
+      first.map(|(index, batch)| {
+        (
+          index,
+          batch.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+        )
+      }),
+      Some((1, vec!["preamble".to_owned()]))
+    );
+    let second = storage
+      .drain_next_batch("agent", "session", 1)
+      .await
+      .expect("second batch should work");
+    assert_eq!(
+      second.map(|(index, batch)| {
+        (
+          index,
+          batch.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+        )
+      }),
+      Some((2, vec!["one".to_owned()]))
+    );
+    assert_eq!(
+      storage
+        .history("agent", "session")
+        .await
+        .expect("history should work"),
+      vec![Message::user("one")]
+    );
+  }
+
+  #[tokio::test]
+  async fn preamble_only_history_is_empty() {
+    let storage = InMemoryLogStorage::new();
+    storage
+      .append("agent", "session", vec![preamble("preamble")])
+      .await
+      .expect("preamble append should work");
+
+    assert_eq!(
+      storage
+        .history("agent", "session")
+        .await
+        .expect("history should work"),
+      Vec::new()
     );
   }
 

@@ -49,18 +49,38 @@
 //!   "defaults": { "model": "gpt-4o" },
 //!   "agent_runtime": {
 //!     "worker": { "task_queue": "carisa-agents" },
-//!     "workflow": { "id_conflict_policy": "use_existing" },
+//!     "workflow": {
+//!       "id_conflict_policy": "use_existing",
+//!       "max_turns": 16
+//!     },
 //!     "activities": {
 //!       "preamble": {
 //!         "schedule": {
 //!           "start_to_close_timeout_ms": 30000,
 //!           "retry": { "maximum_attempts": 5 }
 //!         }
+//!       },
+//!       "llm": {
+//!         "schedule": {
+//!           "start_to_close_timeout_ms": 600000,
+//!           "retry": { "maximum_attempts": 2 }
+//!         },
+//!         "heartbeat_timeout_ms": 60000
+//!       },
+//!       "default_retry": {
+//!         "initial_interval_ms": 100,
+//!         "backoff_coefficient": 2.0,
+//!         "maximum_interval_ms": 10000
 //!       }
 //!     }
 //!   }
 //! }
 //! ```
+//!
+//! Retry blocks are overrides: a field present in an activity wins, a missing
+//! one inherits `default_retry`, and a missing one there uses the type
+//! default (5 attempts, 100 ms, 2.0, 10 s). `maximum_interval_ms: null`
+//! removes the cap.
 //!
 //! Provider `kind` identifies a registered provider dialect: use a vendor
 //! name when it has one dialect, or `vendor/format` otherwise. A gateway
@@ -73,6 +93,14 @@
 //! overrides require rebuilding the application. An agent without an
 //! explicit model uses the platform default. The resolution rules are
 //! documented in [`super::resolve`].
+//!
+//! # Worker startup
+//!
+//! Building a [`super::Worker`] resolves each agent's model and creates its
+//! provider client. A credential that is missing or invalid therefore fails
+//! when the worker is built, not when a workflow starts. This is intentional:
+//! a deployment misconfiguration is visible during startup instead of on the
+//! first completion attempt.
 
 use std::{borrow::Cow, collections::HashMap, fs, path::Path, sync::Arc};
 
@@ -85,6 +113,7 @@ use crate::{
 };
 
 use super::{
+  activities::llm::LlmActivities,
   config::{Defaults, Generation, Model, Provider, Transport},
   connect,
   error::{PlatformError, WorkflowError},
@@ -490,38 +519,51 @@ impl AgentPlatform {
 
   /// Builds worker options for the platform's task queue and dependencies.
   ///
-  /// The worker reconstructs one agent runtime per configured agent. Building a
-  /// runtime borrows the agent and owns only its rendered preamble, so the
-  /// platform keeps its agents for validation without copying their skills.
+  /// The worker reconstructs one agent runtime per configured agent, including
+  /// its provider client: a credential that is missing or invalid fails here,
+  /// when the worker is built, not when a workflow starts.
   ///
   /// # Errors
   ///
-  /// [`WorkflowError::Platform`] when the runtime configuration is invalid and
-  /// [`WorkflowError::Registration`] when the workflow cannot be registered.
+  /// [`WorkflowError::Platform`] when the runtime configuration is invalid or
+  /// an agent runtime cannot be built and [`WorkflowError::Registration`] when
+  /// the workflow cannot be registered.
   pub(crate) fn worker_options(&self) -> Result<WorkerOptions, WorkflowError> {
     self.runtime.validate()?;
 
-    let runtimes = Arc::new(self.agent_runtimes());
-    let activities =
-      PreambleActivities::new(Arc::clone(&self.log_storage), runtimes);
+    let runtimes = Arc::new(self.agent_runtimes()?);
+    let preamble = PreambleActivities::new(
+      Arc::clone(&self.log_storage),
+      Arc::clone(&runtimes),
+    );
+    let llm = LlmActivities::new(Arc::clone(&self.log_storage), runtimes);
     let worker_options =
       WorkerOptions::new(self.runtime.worker().task_queue().to_owned())
         .max_cached_workflows(self.runtime.worker().max_cached_workflows())
         .register_workflow::<AgentLoop>()?
-        .register_activities(activities)
+        .register_activities(preamble)
+        .register_activities(llm)
         .build();
 
     Ok(worker_options)
   }
 
   /// Builds the worker-local registry of agent runtimes.
-  fn agent_runtimes(&self) -> HashMap<AgentId, Arc<AgentRuntime>> {
+  ///
+  /// Each runtime owns the completion model resolved for its agent, so the
+  /// platform model catalog is read once at worker startup.
+  fn agent_runtimes(
+    &self,
+  ) -> Result<HashMap<AgentId, Arc<AgentRuntime>>, PlatformError> {
     self
       .agents
       .iter()
       .map(|agent| {
-        let runtime = AgentRuntime::from_agent(agent);
-        (agent.id().to_owned(), Arc::new(runtime))
+        let resolved = self.resolve(agent)?;
+        let model = connect::completion_model(&resolved, self.transport())?;
+        let runtime =
+          AgentRuntime::new(agent, model, resolved.generation().clone());
+        Ok((agent.id().to_owned(), Arc::new(runtime)))
       })
       .collect()
   }
@@ -630,6 +672,12 @@ impl AgentPlatform {
         &format!("agents[{idx}].model.generation"),
         resolved.generation(),
       )?;
+      if agent.max_turns() == Some(0) {
+        return Err(PlatformError::invalid(
+          format!("agents[{idx}].max_turns"),
+          "must be greater than zero",
+        ));
+      }
       connect::validate_against_catalog(&resolved)?;
     }
 
@@ -1689,6 +1737,23 @@ mod tests {
   }
 
   #[test]
+  fn agent_turn_limit_must_be_positive() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .model("gpt-4o")
+      .max_turns(0_u32)
+      .build()
+      .expect("id and instructions are provided");
+    let error = valid_builder()
+      .agent(agent)
+      .build()
+      .expect_err("a zero limit is invalid");
+
+    assert!(error.to_string().contains("agents[0].max_turns"));
+  }
+
+  #[test]
   fn runtime_config_is_loaded_from_json() {
     let platform = load_file_config(
       r#"{
@@ -1745,7 +1810,7 @@ mod tests {
         .schedule()
         .retry()
         .maximum_attempts(),
-      2
+      Some(2)
     );
   }
 
