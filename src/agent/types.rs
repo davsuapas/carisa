@@ -1,4 +1,8 @@
 //! Agent definitions and builders for runtime use.
+//!
+//! Besides identity, instructions, skills, and model selection, an agent
+//! carries name-only tool declarations, optional per-agent tool defaults, and
+//! an optional complete failure-policy override.
 
 use std::collections::HashMap;
 
@@ -6,7 +10,10 @@ use derive_builder::Builder;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-  DomainSkill, PlatformSkill, agent::config::Generation, identity::AgentId,
+  DomainSkill, PlatformSkill, ToolConfig, ToolFailurePolicy,
+  agent::config::Generation,
+  identity::AgentId,
+  tools::declaration::{normalize_declared_names, validate_declared_names},
 };
 
 /// Model selection and per-agent generation overrides.
@@ -77,6 +84,7 @@ impl From<&str> for AgentModel {
 /// workflow and to resolve its runtime on any worker node. The `nickname` is
 /// only a display label and defaults to the `id`.
 #[derive(Builder, Debug, Clone, Serialize, Deserialize)]
+#[builder(build_fn(validate = "Self::validate"))]
 pub struct Agent {
   /// Stable agent identifier.
   id: AgentId,
@@ -91,20 +99,53 @@ pub struct Agent {
   /// Platform skills for the agent.
   #[builder(default)]
   platform_skills: Vec<PlatformSkill>,
+  /// Names of tools declared directly by this agent.
+  #[builder(default, setter(custom))]
+  #[serde(default)]
+  tools: Vec<String>,
+  /// Defaults applied to tool properties not set by the tool itself.
+  #[builder(default, setter(into, strip_option))]
+  tool_config: Option<ToolConfig>,
+  /// Complete failure-policy override for this agent's tool calls.
+  #[builder(default, setter(strip_option))]
+  tool_failure_policy: Option<ToolFailurePolicy>,
   /// Optional explicit model binding for this agent.
   #[builder(default, setter(into, strip_option))]
   model: Option<AgentModel>,
   /// Optional cap on completion calls for one workflow run.
   ///
   /// When set, it overrides the platform default
-  /// ([`WorkflowConfig::max_turns`]). The value is reserved for the
-  /// conversation and signal phase: a workflow today consumes exactly one
-  /// turn, so it is not reached without tools.
+  /// ([`WorkflowConfig::max_turns`]). The limit counts completion turns across
+  /// tool batches and is not reset when tools execute.
   ///
   /// [`WorkflowConfig::max_turns`]: crate::agent::WorkflowConfig::max_turns
   #[builder(default, setter(into, strip_option))]
   #[serde(alias = "max_iterations")]
   max_turns: Option<u32>,
+}
+
+impl AgentBuilder {
+  /// Declares tool names for this agent, deduplicating them in first order.
+  ///
+  /// A tool declared on an agent is always enabled for that agent. Invalid
+  /// names and malformed [`ToolConfig`] values fail when the agent is built.
+  pub fn tools(
+    &mut self,
+    tools: impl IntoIterator<Item = impl Into<String>>,
+  ) -> &mut Self {
+    self.tools = Some(normalize_declared_names(tools));
+    self
+  }
+
+  fn validate(&self) -> Result<(), String> {
+    if let Some(tools) = &self.tools {
+      validate_declared_names(tools).map_err(|error| error.to_string())?;
+    }
+    if let Some(Some(config)) = &self.tool_config {
+      config.validate().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+  }
 }
 
 impl Agent {
@@ -133,6 +174,21 @@ impl Agent {
     &self.platform_skills
   }
 
+  /// Returns the names of tools declared directly by this agent.
+  pub fn tools(&self) -> &[String] {
+    &self.tools
+  }
+
+  /// Returns the per-agent tool defaults, when configured.
+  pub const fn tool_config(&self) -> Option<&ToolConfig> {
+    self.tool_config.as_ref()
+  }
+
+  /// Returns the complete failure-policy override, when configured.
+  pub const fn tool_failure_policy(&self) -> Option<ToolFailurePolicy> {
+    self.tool_failure_policy
+  }
+
   /// Returns the optional model configuration for the agent.
   pub const fn model(&self) -> Option<&AgentModel> {
     self.model.as_ref()
@@ -140,8 +196,8 @@ impl Agent {
 
   /// Returns the per-agent turn limit, when set.
   ///
-  /// A `None` inherits the platform's workflow limit. The limit is reserved
-  /// for the conversation and signal phase and is not reached without tools.
+  /// A `None` inherits the platform's workflow limit. The limit counts
+  /// completion turns across tool batches and is not reset by tools.
   pub const fn max_turns(&self) -> Option<u32> {
     self.max_turns
   }
@@ -151,6 +207,19 @@ impl Agent {
 mod tests {
   use super::*;
   use crate::skill::types::{DomainSkillBuilder, PlatformSkillBuilder};
+
+  #[test]
+  fn legacy_agent_json_defaults_tools_to_empty() {
+    let agent: Agent = serde_json::from_value(serde_json::json!({
+      "id": "agent-a",
+      "instructions": "Instructions",
+      "domain_skills": [],
+      "platform_skills": []
+    }))
+    .expect("legacy agent JSON deserializes");
+
+    assert_eq!(agent.tools().len(), 0);
+  }
 
   fn make_platform(id: &str) -> PlatformSkill {
     PlatformSkillBuilder::default()
@@ -364,5 +433,50 @@ mod tests {
     }));
 
     assert!(result.is_err(), "an unknown key must not be ignored");
+  }
+
+  #[test]
+  fn agent_tools_and_tool_settings_are_built_and_exposed() {
+    let config = ToolConfig::default()
+      .timeout("2s")
+      .retries(2)
+      .build()
+      .expect("tool config is valid");
+    let agent = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .tools(["search", "lookup", "search"])
+      .tool_config(config.clone())
+      .tool_failure_policy(ToolFailurePolicy::Stop)
+      .build()
+      .expect("agent is valid");
+
+    assert_eq!(agent.tools(), ["search", "lookup"]);
+    assert_eq!(agent.tool_config(), Some(&config));
+    assert_eq!(agent.tool_failure_policy(), Some(ToolFailurePolicy::Stop));
+  }
+
+  #[test]
+  fn agent_builder_rejects_invalid_tool_declarations() {
+    let error = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .tools(["Search"])
+      .build()
+      .expect_err("tool names must be canonical");
+
+    assert!(error.to_string().contains("Search"));
+  }
+
+  #[test]
+  fn agent_builder_rejects_invalid_tool_configuration() {
+    let error = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Instructions".to_owned())
+      .tool_config(ToolConfig::default().timeout("bad"))
+      .build()
+      .expect_err("tool timeout must be validated");
+
+    assert!(error.to_string().contains("invalid tool timeout"));
   }
 }

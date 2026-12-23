@@ -1,56 +1,58 @@
 //! Asynchronous contracts for storing session events and metadata.
 
 use async_trait::async_trait;
-use rig_core::completion::Message;
 
 use super::{
   error::LogError,
-  types::{AppendOutcome, LogMessage, SessionMeta, StoredLogMessage},
+  types::{AppendOutcome, LogRecord, SessionMeta, StoredLogMessage},
 };
 
-/// Active backend for a session's ordered history.
+/// Active backend for a session's ordered journal.
 #[async_trait]
 pub trait LogStorage: Send + Sync {
-  /// Appends messages and returns one outcome for each input, in order.
+  /// Appends journal records and returns one outcome for each input, in order.
   ///
-  /// The outcome distinguishes a new insert from an existing ID without
-  /// requiring a separate lookup. Existing records are preserved.
+  /// Messages and internal journal records share the same atomic, idempotent
+  /// insert. The outcome distinguishes a new insert from an existing ID
+  /// without requiring a separate lookup. Existing records are preserved.
+  ///
+  /// Records representing successive states are appended separately. Two
+  /// concurrent writers of the same record observe one `Inserted` and one
+  /// `AlreadyPresent`; the loser reads the winner instead of overwriting it.
   async fn append(
     &self,
     agent_id: &str,
     session_id: &str,
-    messages: Vec<LogMessage>,
+    records: Vec<LogRecord>,
   ) -> Result<Vec<AppendOutcome>, LogError>;
 
-  /// Finds a message by ID in the active conversation partition.
+  /// Finds a journal record by ID in the active conversation partition.
   ///
   /// The preamble partition and archived conversation partitions are not
-  /// searched. A message just appended to the active partition must be
+  /// searched. A record just appended to the active partition must be
   /// immediately visible here.
-  async fn find_active_message(
+  async fn find_active_record(
     &self,
     agent_id: &str,
     session_id: &str,
-    message_id: &str,
-  ) -> Result<Option<LogMessage>, LogError>;
+    record_id: &str,
+  ) -> Result<Option<LogRecord>, LogError>;
 
-  /// Reads the active message context as completion messages.
+  /// Returns every record of the active conversation partition in
+  /// deterministic order.
   ///
-  /// The result is the conversation the next request sends, in order: it goes
-  /// straight to a completion request, and the provider's request preparation
-  /// validates and shapes it for the target model. No projection is applied
-  /// here, because the stored records already hold rig's own messages.
-  ///
-  /// The context is kept small by condensation: only the messages of the
-  /// current partition are returned.
-  async fn history(
+  /// Message records keep chronological order; internal records may be
+  /// interleaved anywhere because callers index them by deterministic ID.
+  /// Callers project this journal into provider messages without requiring
+  /// the storage backend to interpret internal records.
+  async fn active_records(
     &self,
     agent_id: &str,
     session_id: &str,
-  ) -> Result<Vec<Message>, LogError>;
+  ) -> Result<Vec<LogRecord>, LogError>;
 
-  /// Reads the next batch of messages for a session, without exposing how the
-  /// backend stores them internally.
+  /// Reads the next batch of journal records for a session, without exposing
+  /// how the backend stores them internally.
   ///
   /// `batch_index` is an opaque cursor for the caller; the backend decides how
   /// to map that cursor to the next in-memory batch. Returning `None` means the
@@ -62,7 +64,7 @@ pub trait LogStorage: Send + Sync {
     batch_index: usize,
   ) -> Result<Option<(usize, Vec<StoredLogMessage>)>, LogError>;
 
-  /// Deletes all messages from a session.
+  /// Deletes the journal for a session.
   async fn delete_session(
     &self,
     agent_id: &str,
@@ -70,10 +72,10 @@ pub trait LogStorage: Send + Sync {
   ) -> Result<(), LogError>;
 }
 
-/// Cold backend for retaining migrated messages idempotently.
+/// Cold backend for retaining migrated journal records idempotently.
 #[async_trait]
 pub trait ColdStorage: Send + Sync {
-  /// Appends opaque message payloads without duplicating stored identifiers.
+  /// Appends opaque record payloads without duplicating stored identifiers.
   ///
   /// The payload must be stored without decompression or recompression.
   /// Decoding belongs to the read path, not migration.
@@ -81,7 +83,7 @@ pub trait ColdStorage: Send + Sync {
     &self,
     agent_id: &str,
     session_id: &str,
-    messages: Vec<StoredLogMessage>,
+    records: Vec<StoredLogMessage>,
   ) -> Result<(), LogError>;
 
   /// Stores or replaces archived session metadata.

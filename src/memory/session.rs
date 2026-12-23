@@ -8,16 +8,39 @@
 //!
 //! The module covers:
 //!
-//! - reading the active history as the messages the next request sends,
+//! - reading the active journal records for the next request,
 //! - keeping lightweight metadata about a session lifecycle,
 //! - persisting a streamed completion once it finishes,
 //! - marking the preamble and the condensation summary, which the storage
 //!   backend uses to tell them apart and to split the history into
 //!   partitions,
+//! - storing internal tool call start and result records in the same journal
+//!   with deterministic ids, without exposing them as model messages,
 //! - archiving closed sessions to cold storage without duplicating data.
 //!
-//! A history read back is already provider-agnostic and needs no projection:
-//! rig validates and shapes it for the target model when the request is sent.
+//! Journal entries are [`LogRecord`] values: message records convert from
+//! [`LogMessage`], while internal tool records stay opaque outside the
+//! crate and travel with the active conversation partition.
+//!
+//! # Why the journal has two record shapes
+//!
+//! A [`LogMessage`] is always a conversation record: one rig message plus
+//! its identity and [`Etiqueta`]. Tool execution needs durable call state
+//! that is not a provider message, has its own small payload, and must share
+//! the exact same atomic, idempotent `append`, partition movement, and
+//! migration as conversation messages. Folding that state into
+//! [`LogMessage`] would require a fake message or optional fields that admit
+//! invalid combinations.
+//!
+//! [`LogRecord`] therefore wraps either a [`LogMessage`] or an opaque
+//! internal record. Message records serialize exactly as before, so old
+//! logs remain readable, and internal records carry an explicit kind plus
+//! message and call identities instead of relying on identifier parsing.
+//! Storage backends place internal records in the active conversation
+//! partition without opening new partitions. They return journal records
+//! without interpreting tool payloads or projecting provider messages.
+//! The caller that prepares a model request combines the records with the
+//! relevant tool configuration and builds the provider message history.
 //!
 //! The usual flow is:
 //!
@@ -41,6 +64,7 @@ pub mod inmemory;
 pub use error::LogError;
 pub use storage::{ColdStorage, LogStorage, SessionMetaStore};
 pub use types::{
-  AgentId, AppendOutcome, Etiqueta, LogMessage, MessageId, RIG_CORE_VERSION,
-  SessionId, SessionMeta, StoredLogMessage, TimestampMillis,
+  AgentId, AppendOutcome, Etiqueta, LogMessage, LogRecord, MessageId,
+  RIG_CORE_VERSION, SessionId, SessionMeta, StoredLogMessage, TimestampMillis,
 };
+pub(crate) use types::{InternalRecord, InternalRecordKind};

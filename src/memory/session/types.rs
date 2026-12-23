@@ -15,16 +15,21 @@
 //! Assistant records may also carry the serialized activity result so an
 //! activity retry can return the stored result without calling the model
 //! again.
+//! Internal tool call records are stored in the same journal as opaque
+//! [`LogRecord`] entries and are never returned as provider messages.
 //! Everything else is part of the conversation.
 //!
-//! Reading a session returns the stored messages as they are; converting them
-//! to a request ([`rig_core::completion::CompletionRequest`]) lets rig validate
-//! and shape them for the target model. No projection of our own is needed.
+//! Reading a session returns journal records. The layer preparing a model
+//! request projects those records into messages, including any tool results,
+//! before rig validates and shapes them for the target model.
 
 use std::{
   sync::Arc,
   time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+use std::cell::Cell;
 
 use rig_core::completion::Message;
 use serde::{Deserialize, Serialize};
@@ -39,35 +44,35 @@ pub use crate::identity::{AgentId, SessionId};
 /// records the version it was written with so a reader can tell whether the
 /// stored messages are still readable by this build. Bump this value together
 /// with the `rig-core` dependency in `Cargo.toml`.
-pub const RIG_CORE_VERSION: &str = "0.46";
+pub const RIG_CORE_VERSION: &str = "0.47";
 
-/// Unique identifier of a persisted message.
+/// Unique identifier of a persisted journal record.
 pub type MessageId = String;
 /// Timestamp expressed as milliseconds since the Unix epoch.
 pub type TimestampMillis = i64;
 
-/// Result of attempting to append one message.
+/// Result of attempting to append one journal record.
 ///
 /// The storage backend determines this atomically with the insert, allowing
-/// callers to avoid reading the message back unless another append already
+/// callers to avoid reading the record back unless another append already
 /// stored it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AppendOutcome {
   /// This call created the record.
   Inserted {
-    /// Identifier of the message that was appended.
+    /// Identifier of the record that was appended.
     message_id: MessageId,
   },
   /// The identifier already existed, so its record was left unchanged.
   AlreadyPresent {
-    /// Identifier of the existing message.
+    /// Identifier of the existing record.
     message_id: MessageId,
   },
 }
 
 impl AppendOutcome {
-  /// Creates the outcome for a newly inserted message.
+  /// Creates the outcome for a newly inserted record.
   #[must_use]
   pub fn inserted(message_id: impl Into<MessageId>) -> Self {
     Self::Inserted {
@@ -75,7 +80,7 @@ impl AppendOutcome {
     }
   }
 
-  /// Creates the outcome for a message whose identifier already existed.
+  /// Creates the outcome for a record whose identifier already existed.
   #[must_use]
   pub fn already_present(message_id: impl Into<MessageId>) -> Self {
     Self::AlreadyPresent {
@@ -83,7 +88,7 @@ impl AppendOutcome {
     }
   }
 
-  /// Returns the identifier of the message passed to the append operation.
+  /// Returns the identifier of the record passed to the append operation.
   #[must_use]
   pub fn message_id(&self) -> &str {
     match self {
@@ -94,16 +99,16 @@ impl AppendOutcome {
   }
 }
 
-/// Message in the representation used by a storage backend.
+/// Opaque serialized journal record used during cold-storage migration.
 ///
 /// The payload is intentionally opaque to migration. A cold backend must
 /// preserve it without decoding or recompressing it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct StoredLogMessage {
-  /// Message identifier, kept outside the payload for indexing and deduplication.
+  /// Record identifier, kept outside the payload for indexing and deduplication.
   pub id: MessageId,
-  /// Serialized message bytes in the backend's native format.
+  /// Serialized record bytes in the backend's native format.
   pub payload: Vec<u8>,
 }
 
@@ -129,6 +134,172 @@ pub enum Etiqueta {
   Condensation,
 }
 
+/// Type label of an internal journal record.
+///
+/// The label is explicit and serialized with the record; code never derives
+/// it by parsing a record identifier.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InternalRecordKind {
+  /// The call execution may have started.
+  ToolCallStart,
+  /// The terminal result of a tool call.
+  ToolCallResult,
+}
+
+/// Internal journal record that never becomes a model message.
+///
+/// It shares the session journal because tool execution needs the same
+/// atomic idempotent insert, active partition, and cold migration as
+/// messages, while its payload belongs to the tools module that owns the
+/// record format.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct InternalRecord {
+  /// Deterministic record identifier.
+  id: MessageId,
+  /// Agent that owns the record.
+  agent_id: AgentId,
+  /// Session that owns the record.
+  session_id: SessionId,
+  /// Record creation time.
+  timestamp: TimestampMillis,
+  /// Explicit record kind; never derived by parsing the identifier.
+  kind: InternalRecordKind,
+  /// Payload owned and decoded by the subsystem that created the record.
+  payload: serde_json::Value,
+}
+
+impl InternalRecord {
+  /// Creates an internal record with the current timestamp.
+  pub(crate) fn new(
+    agent_id: &str,
+    session_id: &str,
+    id: impl Into<MessageId>,
+    kind: InternalRecordKind,
+    payload: serde_json::Value,
+  ) -> Self {
+    Self {
+      id: id.into(),
+      agent_id: agent_id.to_owned(),
+      session_id: session_id.to_owned(),
+      timestamp: now_millis(),
+      kind,
+      payload,
+    }
+  }
+
+  /// Returns the deterministic record identifier.
+  pub(crate) fn id(&self) -> &str {
+    &self.id
+  }
+
+  /// Returns the record kind.
+  pub(crate) const fn kind(&self) -> InternalRecordKind {
+    self.kind
+  }
+
+  /// Takes ownership of the opaque payload.
+  pub(crate) fn into_payload(self) -> serde_json::Value {
+    self.payload
+  }
+}
+
+/// One record in the append-only session journal.
+///
+/// Conversation messages are converted with `From<LogMessage>` and serialize
+/// with the exact legacy [`LogMessage`] shape. Internal tool call records are
+/// opaque from outside this crate, carry their explicit record kind and
+/// payload, and are never returned as provider messages.
+///
+/// The wrapper exists so both shapes can use the same atomic insert,
+/// partition, deduplication, and migration path without adding fake fields
+/// to [`LogMessage`] or admitting invalid combinations of message fields.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct LogRecord(RecordInner);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum RecordInner {
+  Message(LogMessage),
+  Internal(InternalRecord),
+}
+
+impl LogRecord {
+  /// Wraps an internal record.
+  pub(crate) const fn internal(record: InternalRecord) -> Self {
+    Self(RecordInner::Internal(record))
+  }
+
+  /// Returns the journal record identifier.
+  pub(crate) fn id(&self) -> &str {
+    match &self.0 {
+      RecordInner::Message(message) => &message.id,
+      RecordInner::Internal(record) => record.id(),
+    }
+  }
+
+  /// Returns the message payload when this is a message record.
+  pub(crate) const fn as_message(&self) -> Option<&LogMessage> {
+    match &self.0 {
+      RecordInner::Message(message) => Some(message),
+      RecordInner::Internal(_) => None,
+    }
+  }
+
+  /// Extracts the message payload when this is a message record.
+  pub(crate) fn into_message(self) -> Option<LogMessage> {
+    match self.0 {
+      RecordInner::Message(message) => Some(message),
+      RecordInner::Internal(_) => None,
+    }
+  }
+
+  /// Extracts the internal payload when this is an internal record.
+  pub(crate) fn into_internal(self) -> Option<InternalRecord> {
+    match self.0 {
+      RecordInner::Message(_) => None,
+      RecordInner::Internal(record) => Some(record),
+    }
+  }
+
+  /// Returns the internal payload when this is an internal record.
+  #[cfg_attr(
+    not(test),
+    expect(
+      dead_code,
+      reason = "internal record inspection is consumed by tests and future \
+                tool diagnostics"
+    )
+  )]
+  pub(crate) const fn as_internal(&self) -> Option<&InternalRecord> {
+    match &self.0 {
+      RecordInner::Internal(record) => Some(record),
+      RecordInner::Message(_) => None,
+    }
+  }
+
+  /// Returns `true` when this record holds the preamble.
+  pub(crate) fn is_preamble(&self) -> bool {
+    self
+      .as_message()
+      .is_some_and(|message| message.etiqueta == Etiqueta::Preamble)
+  }
+
+  /// Returns `true` when this record opens a new partition.
+  pub(crate) fn is_condensation(&self) -> bool {
+    self
+      .as_message()
+      .is_some_and(|message| message.etiqueta == Etiqueta::Condensation)
+  }
+}
+
+impl From<LogMessage> for LogRecord {
+  fn from(message: LogMessage) -> Self {
+    Self(RecordInner::Message(message))
+  }
+}
+
 /// Message stored in a session log.
 ///
 /// The payload is the rig message exactly as it was sent or produced,
@@ -152,7 +323,12 @@ pub struct LogMessage {
   pub etiqueta: Etiqueta,
   /// Message sent to, or produced by, the completion model.
   pub message: Arc<Message>,
-  /// Completion result needed to recover an activity after its storage write.
+  /// Serialized completion trace used for idempotent activity recovery.
+  ///
+  /// This JSON records the model decision, including call identifiers and
+  /// names. Persisted call validity is trace data and is not source of truth;
+  /// recovery recalculates validity from the stored assistant message and the
+  /// current tool snapshot.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub(crate) completion_output: Option<String>,
 }
@@ -349,11 +525,46 @@ impl SessionMeta {
 /// Returns zero if the system clock is before the epoch.
 #[must_use]
 pub fn now_millis() -> TimestampMillis {
+  #[cfg(test)]
+  if let Some(millis) = fixed_test_now() {
+    return millis;
+  }
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |duration| {
       i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+  static FIXED_NOW_MILLIS: Cell<Option<TimestampMillis>> =
+    const { Cell::new(None) };
+}
+
+/// Restores the thread clock when dropped.
+#[cfg(test)]
+pub(crate) struct FixedNowGuard {
+  previous: Option<TimestampMillis>,
+}
+
+#[cfg(test)]
+impl Drop for FixedNowGuard {
+  fn drop(&mut self) {
+    FIXED_NOW_MILLIS.with(|now| now.set(self.previous));
+  }
+}
+
+#[cfg(test)]
+fn fixed_test_now() -> Option<TimestampMillis> {
+  FIXED_NOW_MILLIS.try_with(Cell::get).ok().flatten()
+}
+
+/// Fixes [`now_millis`] on the current test thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn fix_now_millis(millis: TimestampMillis) -> FixedNowGuard {
+  let previous = FIXED_NOW_MILLIS.with(|now| now.replace(Some(millis)));
+  FixedNowGuard { previous }
 }
 
 #[cfg(test)]
@@ -454,6 +665,44 @@ mod tests {
     assert_eq!(log.etiqueta, Etiqueta::None);
     assert!(log.timestamp > 0);
     assert_eq!(log.id.len(), 26);
+  }
+
+  #[test]
+  fn log_record_keeps_legacy_message_json_compatible() {
+    let legacy = serde_json::json!({
+      "id": "01JGFJJZ00AAAAAAAAAAAAAAAA",
+      "agent_id": "agent",
+      "agent_nickname": "",
+      "session_id": "session",
+      "timestamp": 1,
+      "etiqueta": "none",
+      "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    });
+
+    let record: LogRecord =
+      serde_json::from_value(legacy).expect("legacy message decodes");
+    let message = record.as_message().expect("message record");
+    assert_eq!(message.id, "01JGFJJZ00AAAAAAAAAAAAAAAA");
+    assert!(record.as_internal().is_none());
+  }
+
+  #[test]
+  fn log_record_round_trips_internal_metadata() {
+    let record = LogRecord::internal(InternalRecord::new(
+      "agent",
+      "session",
+      "tool-call:start:1:m:1:c",
+      InternalRecordKind::ToolCallStart,
+      serde_json::json!({"message_id": "m", "call_id": "c"}),
+    ));
+
+    let json = serde_json::to_value(&record).expect("record serializes");
+    let restored: LogRecord =
+      serde_json::from_value(json).expect("record deserializes");
+    let internal = restored.as_internal().expect("internal record");
+    assert_eq!(internal.kind(), InternalRecordKind::ToolCallStart);
+    assert_eq!(internal.id(), "tool-call:start:1:m:1:c");
+    assert!(restored.as_message().is_none());
   }
 
   #[test]

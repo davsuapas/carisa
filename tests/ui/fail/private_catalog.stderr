@@ -1,0 +1,11 @@
+error[E0603]: module `catalog` is private
+ --> tests/ui/fail/private_catalog.rs:1:25
+  |
+1 | use carisa_core::tools::catalog::ToolCatalog;
+  |                         ^^^^^^^ private module
+  |
+note: the module `catalog` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod catalog;
+  | ^^^^^^^^^^^^^^^^^^^^^^

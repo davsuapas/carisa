@@ -1,0 +1,11 @@
+error[E0603]: module `batch` is private
+ --> tests/ui/fail/private_batch.rs:1:25
+  |
+1 | use carisa_core::tools::batch::BatchPlan;
+  |                         ^^^^^ private module
+  |
+note: the module `batch` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod batch;
+  | ^^^^^^^^^^^^^^^^^^^^

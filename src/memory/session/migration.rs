@@ -112,11 +112,12 @@ mod tests {
     let cold = Arc::new(InMemoryColdStorage::new());
     let metadata = Arc::new(InMemorySessionMetaStore::new());
     active
-      .append("agent", "session", vec![message("one")])
+      .append("agent", "session", vec![message("one").into()])
       .await
       .expect("active append should work");
+    let expected_meta = meta();
     metadata
-      .put_meta(&meta())
+      .put_meta(&expected_meta)
       .await
       .expect("metadata should work");
     let active_store = log_store(Arc::clone(&active));
@@ -142,12 +143,12 @@ mod tests {
     .await
     .expect("second migration should work");
 
-    assert_eq!(
+    assert!(
       active
-        .history("agent", "session")
+        .active_records("agent", "session")
         .await
-        .expect("history should work"),
-      Vec::new()
+        .expect("active records should be readable")
+        .is_empty()
     );
     assert_eq!(
       cold
@@ -161,7 +162,7 @@ mod tests {
         .get_meta("agent", "session")
         .await
         .expect("cold meta should work"),
-      Some(meta())
+      Some(expected_meta)
     );
     assert!(
       metadata
@@ -173,6 +174,59 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn migration_preserves_internal_tool_records() {
+    let active = Arc::new(InMemoryLogStorage::new());
+    let cold = Arc::new(InMemoryColdStorage::new());
+    let metadata = Arc::new(InMemorySessionMetaStore::new());
+    let start = crate::tools::store::start_record(
+      "agent", "session", "message", "call-1",
+    )
+    .expect("start record builds");
+    let result = crate::tools::store::ToolCallResult::new(
+      "message",
+      "call-1",
+      crate::tools::store::ToolResultStatus::Success,
+      "complete result",
+    )
+    .into_record("agent", "session")
+    .expect("result record builds");
+    active
+      .append(
+        "agent",
+        "session",
+        vec![message("one").into(), start, result],
+      )
+      .await
+      .expect("active append should work");
+    metadata
+      .put_meta(&meta())
+      .await
+      .expect("metadata should work");
+
+    migrate_session_to_cold(
+      "agent",
+      "session",
+      log_store(Arc::clone(&active)),
+      cold_store(Arc::clone(&cold)),
+      metadata_store(Arc::clone(&metadata)),
+    )
+    .await
+    .expect("migration should work");
+
+    let payloads = cold.messages("agent", "session").expect("cold read works");
+    assert_eq!(payloads.len(), 3);
+    let internal = payloads
+      .iter()
+      .filter_map(|payload| {
+        let record: crate::memory::session::LogRecord =
+          serde_json::from_slice(payload).expect("payload decodes");
+        record.as_internal().cloned()
+      })
+      .count();
+    assert_eq!(internal, 2);
+  }
+
+  #[tokio::test]
   async fn migrates_messages_from_every_partition() {
     let active = Arc::new(InMemoryLogStorage::new());
     let cold = Arc::new(InMemoryColdStorage::new());
@@ -181,7 +235,11 @@ mod tests {
       .append(
         "agent",
         "session",
-        vec![message("one"), condensation("summary"), message("two")],
+        vec![
+          message("one").into(),
+          condensation("summary").into(),
+          message("two").into(),
+        ],
       )
       .await
       .expect("active append should work");
@@ -243,7 +301,7 @@ mod tests {
     let active = Arc::new(InMemoryLogStorage::new());
     let metadata = Arc::new(InMemorySessionMetaStore::new());
     active
-      .append("agent", "session", vec![message("one")])
+      .append("agent", "session", vec![message("one").into()])
       .await
       .expect("active append should work");
     metadata
@@ -263,9 +321,9 @@ mod tests {
     assert!(result.is_err());
     assert_eq!(
       active
-        .history("agent", "session")
+        .active_records("agent", "session")
         .await
-        .expect("history should work")
+        .expect("active records should be readable")
         .len(),
       1
     );

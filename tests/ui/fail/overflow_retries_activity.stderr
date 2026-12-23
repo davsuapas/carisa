@@ -1,0 +1,5 @@
+error: `retries` must be a positive integer that fits in u32
+  --> tests/ui/fail/overflow_retries_activity.rs:16:13
+   |
+16 |   retries = 999999999999999999999,
+   |             ^^^^^^^^^^^^^^^^^^^^^

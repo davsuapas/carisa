@@ -94,6 +94,29 @@
 //! explicit model uses the platform default. The resolution rules are
 //! documented in [`super::resolve`].
 //!
+//! The builder also declares platform-level tool names with `.tools([...])`,
+//! sets default tool properties with `.tool_config(ToolConfig::default()...)`,
+//! and chooses the failure policy with `.tool_failure_policy(...)`. Tool
+//! config durations use a positive integer with `ms`, `s`, `m`, or `h`
+//! (for example `"250ms"`, `"5s"`, `"2m"`, `"1h"`); sizes use a positive
+//! integer with `B`, `KiB`, or `MiB` (for example `"512B"`, `"8KiB"`,
+//! `"2MiB"`), case-sensitive in both cases. Tool
+//! implementations are constructed in Rust and registered explicitly with
+//! `.activity_tool(...)` or `.workflow_tool(...)`. Their metadata, schema, and
+//! workflow projection are validated once during `build`; duplicate names and
+//! conflicting majors fail there, and the constructed instances stay private
+//! to the worker. Names are deduplicated in first order and canonical
+//! validation runs in `build`, along with validation of agent and skill
+//! declarations and tool defaults.
+//!
+//! Tool properties resolve independently through tool → agent → platform →
+//! default (`timeout = "5s"`, `max_output = "8KiB"`, `retries = 3`); each
+//! level overrides only the properties it declares. The failure policy does
+//! not cascade by property: an agent either inherits the platform policy or
+//! replaces it completely, and the default when neither declares one is
+//! `continue`. See [`crate::tools`] for the complete authoring and
+//! configuration guide.
+//!
 //! # Worker startup
 //!
 //! Building a [`super::Worker`] resolves each agent's model and creates its
@@ -108,12 +131,21 @@ use derive_builder::Builder;
 use temporalio_sdk::WorkerOptions;
 
 use crate::{
-  agent::activities::preamble::PreambleActivities, identity::AgentId,
+  ToolConfig, ToolFailurePolicy,
+  agent::activities::preamble::PreambleActivities,
+  identity::AgentId,
   memory::session::LogStorage,
+  tools::{
+    ActivityTool, WorkflowTool,
+    catalog::{ToolCatalog, ToolSnapshot, platform_declarations},
+    declaration::{normalize_declared_names, validate_declared_names},
+    registry::{ToolRegistry, activity_pending, workflow_pending},
+    workflow_runtime::WorkflowToolDispatch,
+  },
 };
 
 use super::{
-  activities::llm::LlmActivities,
+  activities::{llm::LlmActivities, tools::ToolsActivities},
   config::{Defaults, Generation, Model, Provider, Transport},
   connect,
   error::{PlatformError, WorkflowError},
@@ -161,6 +193,18 @@ pub struct AgentPlatform {
   /// Runtime configuration for the Temporal agent loop.
   #[builder(default)]
   runtime: AgentRuntimeConfig,
+  /// Names of tools declared directly on the platform.
+  #[builder(default, setter(name = "tools_values"))]
+  tools: Vec<String>,
+  /// Defaults applied to tool properties not set by tool or agent.
+  #[builder(default, setter(name = "tool_config_values"))]
+  tool_config: Option<ToolConfig>,
+  /// Failure policy applied when an agent does not override it.
+  #[builder(default, setter(name = "tool_failure_policy_values"))]
+  tool_failure_policy: Option<ToolFailurePolicy>,
+  /// Worker-local tool descriptors and constructed instances.
+  #[builder(default, setter(custom))]
+  tool_registry: ToolRegistry,
   /// Required active log storage backend.
   log_storage: Arc<dyn LogStorage>,
 }
@@ -174,6 +218,10 @@ impl std::fmt::Debug for AgentPlatform {
       .field("defaults", &self.defaults)
       .field("agents", &self.agents)
       .field("runtime", &self.runtime)
+      .field("tools", &self.tools)
+      .field("tool_config", &self.tool_config)
+      .field("tool_failure_policy", &self.tool_failure_policy)
+      .field("tool_registry", &self.tool_registry)
       .field("log_storage", &"Arc<dyn LogStorage>")
       .finish()
   }
@@ -188,6 +236,10 @@ impl std::fmt::Debug for AgentPlatformBuilder {
       .field("defaults", &self.defaults)
       .field("agents", &self.agents)
       .field("runtime", &self.runtime)
+      .field("tools", &self.tools)
+      .field("tool_config", &self.tool_config)
+      .field("tool_failure_policy", &self.tool_failure_policy)
+      .field("tool_registry", &self.tool_registry)
       .field("log_storage", &"Arc<dyn LogStorage>")
       .finish()
   }
@@ -299,6 +351,70 @@ impl AgentPlatformBuilder {
     self
   }
 
+  /// Declares tool names available at platform level.
+  ///
+  /// Names are deduplicated in first order and validated when the platform
+  /// is built. Platform declarations are always enabled.
+  #[must_use]
+  pub fn tools(
+    mut self,
+    tools: impl IntoIterator<Item = impl Into<String>>,
+  ) -> Self {
+    self.tools = Some(normalize_declared_names(tools));
+    self
+  }
+
+  /// Sets default tool properties for this platform.
+  ///
+  /// The configuration only overrides the properties it declares; unset
+  /// ones continue down the cascade or fall back to the built-in defaults.
+  /// The value is validated when the platform is built.
+  #[must_use]
+  pub fn tool_config(mut self, config: ToolConfig) -> Self {
+    self.tool_config = Some(Some(config));
+    self
+  }
+
+  /// Sets the platform failure policy for tool calls.
+  ///
+  /// An agent may override it completely for its own tools.
+  #[must_use]
+  pub const fn tool_failure_policy(
+    mut self,
+    policy: ToolFailurePolicy,
+  ) -> Self {
+    self.tool_failure_policy = Some(Some(policy));
+    self
+  }
+
+  /// Registers one constructed activity tool implementation.
+  ///
+  /// The implementation is validated and built once when the platform is
+  /// built. Registering two implementations with the same canonical name, or
+  /// two majors under the same name, fails at that point.
+  #[must_use]
+  pub fn activity_tool<T: ActivityTool>(mut self, tool: T) -> Self {
+    self
+      .tool_registry
+      .get_or_insert_with(ToolRegistry::default)
+      .push_pending(activity_pending(tool));
+    self
+  }
+
+  /// Registers one constructed workflow tool implementation.
+  ///
+  /// Workflow tools use the same single name/major registration rule as
+  /// activity tools. Their descriptor and bounded projection are derived from
+  /// the declared view type when the platform is built.
+  #[must_use]
+  pub fn workflow_tool<T: WorkflowTool>(mut self, tool: T) -> Self {
+    self
+      .tool_registry
+      .get_or_insert_with(ToolRegistry::default)
+      .push_pending(workflow_pending(tool));
+    self
+  }
+
   /// Appends one agent to the platform.
   #[must_use]
   pub fn agent(mut self, agent: crate::agent::Agent) -> Self {
@@ -323,9 +439,13 @@ impl AgentPlatformBuilder {
   /// Returns an error when required data is missing or a reference points
   /// to a missing target.
   pub fn build(self) -> Result<AgentPlatform, PlatformError> {
-    let platform = self
+    let mut platform = self
       .build_inner()
       .map_err(|error| PlatformError::invalid("platform", error.to_string()))?;
+    platform
+      .tool_registry
+      .finalize()
+      .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
     platform.validate()?;
     Ok(platform)
   }
@@ -483,6 +603,10 @@ impl AgentPlatform {
       defaults,
       agents,
       runtime: AgentRuntimeConfig::default(),
+      tools: Vec::new(),
+      tool_config: None,
+      tool_failure_policy: None,
+      tool_registry: ToolRegistry::new(),
       log_storage,
     }
   }
@@ -517,6 +641,46 @@ impl AgentPlatform {
     &self.runtime
   }
 
+  /// Returns the names of tools declared directly on the platform.
+  pub fn tools(&self) -> &[String] {
+    &self.tools
+  }
+
+  /// Returns the platform-level tool defaults, when configured.
+  pub const fn tool_config(&self) -> Option<&ToolConfig> {
+    self.tool_config.as_ref()
+  }
+
+  /// Returns the platform failure policy, when configured.
+  pub const fn tool_failure_policy(&self) -> Option<ToolFailurePolicy> {
+    self.tool_failure_policy
+  }
+
+  /// Builds the immutable tool snapshot for one agent.
+  pub(super) fn tool_snapshot_for(
+    &self,
+    agent: &crate::agent::Agent,
+  ) -> Result<ToolSnapshot, PlatformError> {
+    let catalog = ToolCatalog::resolve(
+      &self.tool_registry,
+      &self.tools,
+      self.tool_config.as_ref(),
+      self.tool_failure_policy,
+      agent,
+    )
+    .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
+    let snapshot = catalog.into_snapshot();
+    snapshot
+      .verify_against(&self.tool_registry)
+      .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
+    Ok(snapshot)
+  }
+
+  /// Borrows the shared log storage for the client-side result layer.
+  pub(super) const fn log_storage(&self) -> &Arc<dyn LogStorage> {
+    &self.log_storage
+  }
+
   /// Builds worker options for the platform's task queue and dependencies.
   ///
   /// The worker reconstructs one agent runtime per configured agent, including
@@ -532,16 +696,27 @@ impl AgentPlatform {
     self.runtime.validate()?;
 
     let runtimes = Arc::new(self.agent_runtimes()?);
+    let registry = Arc::new(self.tool_registry.clone());
+    let workflow_dispatch =
+      WorkflowToolDispatch::from_registry(registry.as_ref());
     let preamble = PreambleActivities::new(
       Arc::clone(&self.log_storage),
       Arc::clone(&runtimes),
     );
-    let llm = LlmActivities::new(Arc::clone(&self.log_storage), runtimes);
+    let tools = ToolsActivities::new(
+      Arc::clone(&self.log_storage),
+      Arc::clone(&registry),
+    );
+    let llm =
+      LlmActivities::new(Arc::clone(&self.log_storage), runtimes, registry);
     let worker_options =
       WorkerOptions::new(self.runtime.worker().task_queue().to_owned())
         .max_cached_workflows(self.runtime.worker().max_cached_workflows())
-        .register_workflow::<AgentLoop>()?
+        .register_workflow_with_factory::<AgentLoop, _>(move || {
+          AgentLoop::with_dispatch(workflow_dispatch.clone())
+        })?
         .register_activities(preamble)
+        .register_activities(tools)
         .register_activities(llm)
         .build();
 
@@ -601,6 +776,8 @@ impl AgentPlatform {
     if let Some(transport) = &self.transport {
       validate_transport(transport)?;
     }
+
+    self.validate_tool_first_level()?;
 
     if self
       .transport
@@ -678,11 +855,96 @@ impl AgentPlatform {
           "must be greater than zero",
         ));
       }
+      validate_agent_tools(idx, agent)?;
       connect::validate_against_catalog(&resolved)?;
     }
 
+    self.validate_tool_declarations()?;
     Ok(())
   }
+
+  /// Validates platform-level tool declarations and defaults.
+  fn validate_tool_first_level(&self) -> Result<(), PlatformError> {
+    validate_declared_names(&self.tools)
+      .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
+    if let Some(config) = &self.tool_config {
+      config.validate().map_err(|error| {
+        PlatformError::invalid("tool_config", error.to_string())
+      })?;
+    }
+    Ok(())
+  }
+
+  /// Resolves every platform, agent, and skill declaration against the
+  /// compiled registry, rejecting missing implementations before any run.
+  fn validate_tool_declarations(&self) -> Result<(), PlatformError> {
+    let declarations = platform_declarations(&self.tools, &self.agents)
+      .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
+    for declaration in declarations {
+      if self
+        .tool_registry
+        .get(declaration.name().as_str())
+        .is_none()
+      {
+        return Err(PlatformError::invalid(
+          "tools",
+          format!(
+            "tool `{}` declared at {} is not registered",
+            declaration.name(),
+            declaration.origin()
+          ),
+        ));
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Validates one agent's tool declarations, defaults, and skill declarations.
+fn validate_agent_tools(
+  idx: usize,
+  agent: &crate::agent::Agent,
+) -> Result<(), PlatformError> {
+  validate_declared_names(agent.tools()).map_err(|error| {
+    PlatformError::invalid(format!("agents[{idx}].tools"), error.to_string())
+  })?;
+  if let Some(config) = agent.tool_config() {
+    config.validate().map_err(|error| {
+      PlatformError::invalid(
+        format!("agents[{idx}].tool_config"),
+        error.to_string(),
+      )
+    })?;
+  }
+  validate_skill_tools(
+    idx,
+    "domain_skills",
+    agent.domain_skills().iter().map(crate::DomainSkill::tools),
+  )?;
+  validate_skill_tools(
+    idx,
+    "platform_skills",
+    agent
+      .platform_skills()
+      .iter()
+      .map(crate::PlatformSkill::tools),
+  )
+}
+
+fn validate_skill_tools<'a>(
+  idx: usize,
+  section: &str,
+  skills: impl IntoIterator<Item = &'a [String]>,
+) -> Result<(), PlatformError> {
+  for (skill_idx, tools) in skills.into_iter().enumerate() {
+    validate_declared_names(tools).map_err(|error| {
+      PlatformError::invalid(
+        format!("agents[{idx}].{section}[{skill_idx}].tools"),
+        error.to_string(),
+      )
+    })?;
+  }
+  Ok(())
 }
 
 /// Validates the shared transport settings.
@@ -1855,5 +2117,411 @@ mod tests {
       .expect("the workflow and activity register");
 
     assert_eq!(options.task_queue, "carisa-agents");
+  }
+
+  #[test]
+  fn platform_tools_and_tool_settings_are_built_and_exposed() {
+    let config = ToolConfig::default()
+      .timeout("10s")
+      .max_output("16KiB")
+      .retries(4)
+      .build()
+      .expect("tool config is valid");
+    let platform = valid_builder()
+      .tools(["echo", "echo"])
+      .activity_tool(EchoTool)
+      .tool_config(config.clone())
+      .tool_failure_policy(ToolFailurePolicy::Stop)
+      .build()
+      .expect("platform is valid");
+
+    assert_eq!(platform.tools(), ["echo"]);
+    assert_eq!(platform.tool_config(), Some(&config));
+    assert_eq!(
+      platform.tool_failure_policy(),
+      Some(ToolFailurePolicy::Stop)
+    );
+  }
+
+  #[test]
+  fn platform_rejects_invalid_tool_declarations() {
+    let error = valid_builder()
+      .tools(["Search"])
+      .build()
+      .expect_err("tool names must be canonical");
+
+    assert!(error.to_string().contains("tools"));
+    assert!(error.to_string().contains("Search"));
+  }
+
+  #[test]
+  fn platform_rejects_invalid_tool_configuration() {
+    let error = valid_builder()
+      .tool_config(ToolConfig::default().retries(0))
+      .build()
+      .expect_err("tool retries must be validated");
+
+    assert!(error.to_string().contains("tool_config"));
+  }
+
+  #[test]
+  fn platform_validates_tool_declarations_from_agents_and_skills() {
+    let agent: crate::Agent = serde_json::from_value(serde_json::json!({
+      "id": "agent-a",
+      "instructions": "Instructions",
+      "domain_skills": [],
+      "platform_skills": [],
+      "tools": ["Invoice"],
+      "model": { "id": "gpt-4o" }
+    }))
+    .expect("agent deserializes");
+    let agent_error = valid_builder()
+      .agent(agent)
+      .build()
+      .expect_err("invalid agent declaration is rejected");
+
+    let skill =
+      serde_json::from_value::<crate::DomainSkill>(serde_json::json!({
+        "id": "orders",
+        "title": "Orders",
+        "description": "Orders",
+        "instructions": "Handle orders",
+        "version": "1.0.0",
+        "tools": ["Invoice"]
+      }))
+      .expect("skill deserializes");
+    let agent: crate::Agent = serde_json::from_value(serde_json::json!({
+      "id": "agent-a",
+      "instructions": "Instructions",
+      "domain_skills": [skill],
+      "platform_skills": [],
+      "tools": [],
+      "model": { "id": "gpt-4o" }
+    }))
+    .expect("agent deserializes");
+    let skill_error = valid_builder()
+      .agent(agent)
+      .build()
+      .expect_err("invalid skill declaration is rejected");
+
+    assert!(agent_error.to_string().contains("agents[0].tools"));
+    assert!(
+      skill_error
+        .to_string()
+        .contains("agents[0].domain_skills[0].tools")
+    );
+  }
+
+  #[derive(Debug, serde::Deserialize, crate::tools::JsonSchema)]
+  struct EchoArgs {
+    text: String,
+  }
+
+  #[derive(Debug, serde::Serialize)]
+  struct EchoOutput {
+    text: String,
+  }
+
+  #[derive(Debug, serde::Serialize)]
+  struct EchoError;
+
+  struct EchoTool;
+
+  #[crate::tools::activity_tool(
+    name = "echo",
+    version = "1.5.0",
+    description = "Echo text.",
+    idempotency = "natural",
+    concurrency = safe
+  )]
+  impl crate::tools::ActivityTool for EchoTool {
+    type Args = EchoArgs;
+    type Output = EchoOutput;
+    type Error = EchoError;
+
+    async fn call(
+      &self,
+      ctx: &crate::tools::ToolContext,
+      args: EchoArgs,
+    ) -> Result<EchoOutput, crate::tools::ToolFailure<EchoError>> {
+      ctx.heartbeat().await?;
+      Ok(EchoOutput { text: args.text })
+    }
+  }
+
+  struct EchoV2Tool;
+
+  #[crate::tools::activity_tool(
+    name = "echo",
+    version = "2.0.0",
+    description = "Echo text v2.",
+    idempotency = "natural",
+    concurrency = safe
+  )]
+  impl crate::tools::ActivityTool for EchoV2Tool {
+    type Args = EchoArgs;
+    type Output = EchoOutput;
+    type Error = EchoError;
+
+    async fn call(
+      &self,
+      ctx: &crate::tools::ToolContext,
+      args: EchoArgs,
+    ) -> Result<EchoOutput, crate::tools::ToolFailure<EchoError>> {
+      ctx.heartbeat().await?;
+      Ok(EchoOutput { text: args.text })
+    }
+  }
+
+  #[test]
+  fn platform_registers_tools_once_and_shares_the_instance() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent-a".to_owned())
+      .instructions("Instructions".to_owned())
+      .tools(["echo"])
+      .model("gpt-4o")
+      .build()
+      .expect("id and instructions are provided");
+    let platform = valid_builder()
+      .agent(agent)
+      .activity_tool(EchoTool)
+      .build()
+      .expect("tool implementation registers");
+    let first = platform
+      .tool_registry
+      .get("echo")
+      .expect("echo is registered");
+    let cloned = platform.clone();
+    let second = cloned
+      .tool_registry
+      .get("echo")
+      .expect("echo is registered on clone");
+
+    assert_eq!(platform.tool_registry.len(), 1);
+    assert!(Arc::ptr_eq(first, second));
+  }
+
+  #[test]
+  fn platform_rejects_duplicate_tool_names() {
+    let error = valid_builder()
+      .activity_tool(EchoTool)
+      .activity_tool(EchoTool)
+      .build()
+      .expect_err("duplicate registrations fail");
+
+    assert!(error.to_string().contains("tools"));
+    assert!(error.to_string().contains("duplicate"));
+  }
+
+  #[test]
+  fn platform_rejects_conflicting_tool_majors() {
+    let error = valid_builder()
+      .activity_tool(EchoTool)
+      .activity_tool(EchoV2Tool)
+      .build()
+      .expect_err("conflicting majors fail");
+
+    assert!(error.to_string().contains("tools"));
+    assert!(error.to_string().contains("conflicting majors"));
+  }
+
+  fn skill_declaring_echo(id: &str) -> crate::DomainSkill {
+    crate::DomainSkillBuilder::default()
+      .id(id.to_owned())
+      .title(id.to_owned())
+      .description(id.to_owned())
+      .instructions(id.to_owned())
+      .version("1.0.0".to_owned())
+      .tools(["echo"])
+      .build()
+      .expect("skill builds")
+  }
+
+  #[test]
+  fn platform_rejects_declarations_without_a_compiled_tool() {
+    let platform = valid_builder()
+      .activity_tool(EchoTool)
+      .build()
+      .expect("platform builds");
+    assert_eq!(platform.tools(), Vec::<String>::new());
+
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent-a".to_owned())
+      .instructions("Instructions".to_owned())
+      .domain_skills(vec![
+        crate::DomainSkillBuilder::default()
+          .id("orders".to_owned())
+          .title("Orders".to_owned())
+          .description("Orders".to_owned())
+          .instructions("Orders".to_owned())
+          .version("1.0.0".to_owned())
+          .tools(["missing"])
+          .build()
+          .expect("skill builds"),
+      ])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let error = valid_builder()
+      .activity_tool(EchoTool)
+      .agent(agent)
+      .build()
+      .expect_err("missing compiled declaration fails at build");
+
+    let rendered = error.to_string();
+    assert!(rendered.contains("skill `orders`"), "{rendered}");
+    assert!(rendered.contains("missing"), "{rendered}");
+    assert!(rendered.contains("not registered"), "{rendered}");
+  }
+
+  #[test]
+  fn platform_accepts_a_tool_declared_by_multiple_skills() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent-a".to_owned())
+      .instructions("Instructions".to_owned())
+      .domain_skills(vec![
+        skill_declaring_echo("orders"),
+        skill_declaring_echo("billing"),
+      ])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let platform = valid_builder()
+      .activity_tool(EchoTool)
+      .agent(agent.clone())
+      .build()
+      .expect("shared declaration builds");
+    let snapshot = platform
+      .tool_snapshot_for(&agent)
+      .expect("snapshot resolves shared tool");
+    let tool = snapshot.tool("echo").expect("echo present");
+
+    assert_eq!(
+      tool.declarations(),
+      [
+        crate::tools::declaration::DeclarationOrigin::Skill(
+          "orders".to_owned()
+        ),
+        crate::tools::declaration::DeclarationOrigin::Skill(
+          "billing".to_owned()
+        )
+      ]
+    );
+    assert_eq!(tool.skill_hints(), ["billing", "orders"]);
+    assert!(!tool.is_enabled());
+  }
+
+  #[test]
+  fn platform_snapshots_resolve_agent_defaults_and_share_the_instance() {
+    let first = crate::agent::AgentBuilder::default()
+      .id("first".to_owned())
+      .instructions("First.".to_owned())
+      .tools(["echo"])
+      .tool_config(
+        ToolConfig::default()
+          .timeout("1s")
+          .retries(1)
+          .build()
+          .expect("config valid"),
+      )
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let second = crate::agent::AgentBuilder::default()
+      .id("second".to_owned())
+      .instructions("Second.".to_owned())
+      .tools(["echo"])
+      .tool_config(
+        ToolConfig::default()
+          .timeout("3s")
+          .max_output("2KiB")
+          .retries(5)
+          .build()
+          .expect("config valid"),
+      )
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let platform = valid_builder()
+      .activity_tool(EchoTool)
+      .agent(first.clone())
+      .agent(second.clone())
+      .build()
+      .expect("platform builds");
+
+    let first_snapshot = platform
+      .tool_snapshot_for(&first)
+      .expect("first snapshot builds");
+    let second_snapshot = platform
+      .tool_snapshot_for(&second)
+      .expect("second snapshot builds");
+    let first_tool = first_snapshot.tool("echo").expect("echo present");
+    let second_tool = second_snapshot.tool("echo").expect("echo present");
+
+    assert_eq!(
+      first_tool.timeout(),
+      Some(std::time::Duration::from_secs(1))
+    );
+    assert_eq!(first_tool.max_output(), 8 * 1024);
+    assert_eq!(first_tool.retries(), Some(1));
+    assert_eq!(
+      second_tool.timeout(),
+      Some(std::time::Duration::from_secs(3))
+    );
+    assert_eq!(second_tool.max_output(), 2 * 1024);
+    assert_eq!(second_tool.retries(), Some(5));
+    let registered = platform
+      .tool_registry
+      .get("echo")
+      .expect("echo is registered");
+    let again = platform
+      .tool_registry
+      .get("echo")
+      .expect("echo is registered again");
+    assert!(Arc::ptr_eq(registered, again));
+  }
+
+  #[test]
+  fn platform_enables_always_loaded_skill_tools_only() {
+    let always_loaded = crate::PlatformSkillBuilder::default()
+      .id("always".to_owned())
+      .title("Always".to_owned())
+      .description("Always".to_owned())
+      .instructions("Always".to_owned())
+      .version("1.0.0".to_owned())
+      .always_load(true)
+      .tools(["echo"])
+      .build()
+      .expect("platform skill builds");
+    let loaded_agent = crate::agent::AgentBuilder::default()
+      .id("loaded".to_owned())
+      .instructions("Instructions".to_owned())
+      .platform_skills(vec![always_loaded])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let unloaded_agent = crate::agent::AgentBuilder::default()
+      .id("unloaded".to_owned())
+      .instructions("Instructions".to_owned())
+      .domain_skills(vec![skill_declaring_echo("orders")])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let platform = valid_builder()
+      .activity_tool(EchoTool)
+      .agent(loaded_agent.clone())
+      .agent(unloaded_agent.clone())
+      .build()
+      .expect("platform builds");
+
+    let loaded = platform
+      .tool_snapshot_for(&loaded_agent)
+      .expect("loaded snapshot builds");
+    let unloaded = platform
+      .tool_snapshot_for(&unloaded_agent)
+      .expect("unloaded snapshot builds");
+
+    assert!(loaded.tool("echo").expect("echo present").is_enabled());
+    assert!(!unloaded.tool("echo").expect("echo present").is_enabled());
   }
 }

@@ -1,0 +1,5 @@
+error: invalid tool version `1.2`: expected MAJOR.MINOR.PATCH
+  --> tests/ui/fail/malformed_version_activity.rs:14:13
+   |
+14 |   version = "1.2",
+   |             ^^^^^

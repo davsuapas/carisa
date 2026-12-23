@@ -9,33 +9,67 @@
 //!
 //! ```text
 //! Start -> StorePreamble -> CallLlm -> Stop
+//!                              |          ^
+//!                              v          |
+//!                       PendingBatch -> ExecuteBatch
 //! ```
 //!
-//! `Stop` is terminal for this phase: the workflow is single-shot. A later
-//! phase will turn it into `Stop -> WaitingForInput` (a signal) without
-//! rebuilding the machine.
+//! A completion turn without tool calls stops the loop and returns its
+//! message identifier. A turn with calls enters `PendingBatch`, where the
+//! workflow resolves prechecks, classifies dynamic calls, and plans the batch.
+//! `ExecuteBatch` runs the plan block by block and returns to `CallLlm` after
+//! the last block; `Stop` is terminal until a later signal phase adds input
+//! waiting without rebuilding the machine.
 //!
-//! A completion turn is always final: the request does not advertise tools,
-//! so a response that requests them fails the turn instead of adding a state.
+//! # State in memory and replay
+//!
+//! The machine holds two transient, derived fields while a tool turn is in
+//! progress:
+//!
+//! - `pending_calls`: only `call_id`, name, and validity from the recorded
+//!   `LlmDone` result. It is needed while the workflow resolves prechecks and
+//!   awaits classification (`PrepareBatch`) and is cleared when `BatchPlanned`
+//!   applies.
+//! - `batch_plan`: the pure [`BatchPlan`] built from the frozen snapshot, the
+//!   pending calls, and the recorded classification output. While
+//!   `ExecuteBatch` runs, the plan's per-call states are updated after each
+//!   block (`Completed` or `Omitted`), and the frozen failure policy is
+//!   applied. The plan drives which block runs next and whether more blocks
+//!   remain.
+//!
+//! Storing them is not persistence: they are part of the workflow instance's
+//! in-memory state, not a separate field in Event History or storage. They are
+//! needed because the workflow processes one action per loop iteration and
+//! awaits activities between actions; local branch variables do not survive
+//! that return. On replay Temporal re-executes the workflow from the start,
+//! the recorded LLM and classification activity results arrive again, and the
+//! same deterministic code rebuilds the same `pending_calls` and `batch_plan`.
+//! They carry only references, names, validity, classes, states, and the
+//! frozen policy; never arguments, results, text, or reasoning.
+//!
+//! The machine also keeps `iteration` across tool batches (the turn limit is
+//! never reset by tools), the accumulated usage, and the last message
+//! identifier returned when the loop stops.
 //!
 //! # Failure and limits
 //!
 //! Any activity failure or an invalid transition ends in
 //! `Failed(AgentFailure)`. `CallLlm` runs a single
 //! [`AgentLoopMachine::checkpoint`] hook before every attempt. The hook is a
-//! no-op today and is the reserved place for workflow updates and stop
-//! requests.
+//! no-op today and is the reserved place for applying workflow updates and
+//! stop requests.
 //!
-//! [`AgentLoopMachine::max_turns`] is **reserved** for the conversation
-//! and signal phase: without tools the loop always goes from `CallLlm` to
-//! `Stop`, so a workflow consumes exactly one turn and the limit is
-//! unreachable today. `FailureStage::IterationLimit` stays for that phase too.
+//! [`AgentLoopMachine::max_turns`] counts completion turns, not tool batches:
+//! the counter is not reset when tools run, and reaching the limit before a
+//! new completion call fails with `FailureStage::IterationLimit`.
 //!
 //! # Results are provider-neutral
 //!
-//! [`AgentResult`] contains only values defined by this crate, never tool
-//! calls. The raw rig message remains in session storage and is referenced
-//! through [`AgentResult::final_message_id`].
+//! The workflow returns the internal [`AgentLoopResult`], which carries only
+//! status, usage, iterations, failure, and the identifier of the stored final
+//! message. The public [`AgentResult`] replaces that identifier with the
+//! projected message read from storage by the client result layer. Neither
+//! value carries raw rig messages or tool calls.
 
 use std::mem;
 
@@ -45,6 +79,7 @@ use crate::{
   agent::llm::{FinalMessage, LlmTurnInput, LlmTurnOutput, UsageSummary},
   identity::{AgentId, SessionId},
   session::MessageId,
+  tools::batch::{BatchCallResult, BatchPlan},
 };
 
 /// Terminal status of one agent loop.
@@ -67,9 +102,9 @@ pub enum FailureStage {
   Preamble,
   /// Calling the completion model.
   Llm,
+  /// Scheduling or finalizing tool calls.
+  Tool,
   /// Exhausting the configured iteration limit.
-  ///
-  /// Reserved: the current loop consumes one turn and never reaches it.
   IterationLimit,
   /// An invalid transition inside the state machine.
   Machine,
@@ -91,12 +126,12 @@ pub struct AgentFailure {
   pub max_attempts: Option<u32>,
 }
 
-/// Result of one agent loop.
+/// Public result of one agent loop.
 ///
-/// The raw assistant message stays in session storage; only its identifier and
-/// a provider-neutral projection are returned. A result never carries tool
-/// calls: the request does not advertise tools, so one in a response fails the
-/// turn.
+/// The raw assistant message stays in session storage. The client result layer
+/// reads it by the internal identifier carried by the workflow result and
+/// attaches only the provider-neutral [`FinalMessage`] projection. This type
+/// never exposes that identifier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AgentResult {
@@ -104,14 +139,44 @@ pub struct AgentResult {
   pub status: AgentStatus,
   /// Accumulated usage over every completion turn.
   pub usage: UsageSummary,
-  /// Number of completion turns applied: 1 on success, 0 on failure.
+  /// Number of completion turns applied so far.
   pub iterations: u32,
-  /// Identifier of the last stored assistant message.
-  pub final_message_id: Option<MessageId>,
   /// Projection of the final message; only set when the loop stopped.
   pub final_message: Option<FinalMessage>,
   /// Failure details; only set when the loop failed.
   pub failure: Option<AgentFailure>,
+}
+
+/// Internal result returned by the workflow to its client-side result layer.
+///
+/// It carries the identifier of the stored final message instead of content,
+/// so the Event History never grows with the response. The client layer reads
+/// that message from session storage before building [`AgentResult`]. Old
+/// histories used `final_message_id`; the alias keeps them readable, and the
+/// removed `final_message` field is ignored during deserialization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+  unreachable_pub,
+  reason = "the Temporal workflow macro requires a public return \
+            interface type; machine is a private module and the type is not \
+            re-exported"
+)]
+pub struct AgentLoopResult {
+  /// Terminal status.
+  pub(crate) status: AgentStatus,
+  /// Accumulated usage over every completion turn.
+  pub(crate) usage: UsageSummary,
+  /// Number of completion turns applied so far.
+  pub(crate) iterations: u32,
+  /// Identifier of the stored final message, present when the loop stopped.
+  #[serde(
+    default,
+    alias = "final_message_id",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub(crate) message_id: Option<MessageId>,
+  /// Failure details; only set when the loop failed.
+  pub(crate) failure: Option<AgentFailure>,
 }
 
 /// State of one agent loop.
@@ -123,6 +188,10 @@ pub(super) enum AgentState {
   StorePreamble,
   /// A completion turn must run.
   CallLlm,
+  /// A completion turn requested tool calls that must be planned.
+  PendingBatch,
+  /// The planned tool batch is executing block by block.
+  ExecuteBatch,
   /// Terminal success.
   Stop,
   /// Terminal failure.
@@ -136,6 +205,8 @@ impl AgentState {
       Self::Start => "start",
       Self::StorePreamble => "store_preamble",
       Self::CallLlm => "call_llm",
+      Self::PendingBatch => "pending_batch",
+      Self::ExecuteBatch => "execute_batch",
       Self::Stop => "stop",
       Self::Failed(_) => "failed",
     }
@@ -151,6 +222,17 @@ pub(super) enum AgentEvent {
   PreambleStored,
   /// A completion turn returned.
   LlmDone(LlmTurnOutput),
+  /// The workflow planned the pending call batch.
+  BatchPlanned(BatchPlan),
+  /// The workflow completed one planned block of calls.
+  BlockCompleted {
+    /// Index of the completed block in the plan.
+    block_index: usize,
+    /// Terminal results of the calls in the block, in original call order.
+    results: Vec<BatchCallResult>,
+    /// Whether more blocks remain to execute.
+    has_more_blocks: bool,
+  },
   /// An activity or the machine failed.
   Failed(AgentFailure),
   /// The iteration limit was reached before a completion turn.
@@ -167,6 +249,8 @@ impl AgentEvent {
       Self::Started => "started",
       Self::PreambleStored => "preamble_stored",
       Self::LlmDone(_) => "llm_done",
+      Self::BatchPlanned(_) => "batch_planned",
+      Self::BlockCompleted { .. } => "block_completed",
       Self::Failed(_) => "failed",
       Self::IterationLimit { .. } => "iteration_limit",
     }
@@ -188,7 +272,7 @@ pub(super) struct Transition {
 ///
 /// Terminal states ignore every event. An event the current state cannot
 /// handle produces `Failed` with [`FailureStage::Machine`]; it never panics.
-pub(super) fn next(state: AgentState, event: AgentEvent) -> AgentState {
+pub(super) fn next(state: AgentState, event: &AgentEvent) -> AgentState {
   match state {
     AgentState::Stop => return AgentState::Stop,
     AgentState::Failed(failure) => return AgentState::Failed(failure),
@@ -200,10 +284,34 @@ pub(super) fn next(state: AgentState, event: AgentEvent) -> AgentState {
     (AgentState::StorePreamble, AgentEvent::PreambleStored) => {
       AgentState::CallLlm
     }
-    (AgentState::CallLlm, AgentEvent::LlmDone(_)) => AgentState::Stop,
-    (AgentState::CallLlm, AgentEvent::Failed(failure)) => {
-      AgentState::Failed(failure)
+    (AgentState::CallLlm, AgentEvent::LlmDone(output)) => {
+      if output.calls.is_empty() {
+        AgentState::Stop
+      } else {
+        AgentState::PendingBatch
+      }
     }
+    (
+      AgentState::CallLlm | AgentState::PendingBatch | AgentState::ExecuteBatch,
+      AgentEvent::Failed(failure),
+    ) => AgentState::Failed(failure.clone()),
+    (AgentState::PendingBatch, AgentEvent::BatchPlanned(_)) => {
+      AgentState::ExecuteBatch
+    }
+    (
+      AgentState::ExecuteBatch,
+      AgentEvent::BlockCompleted {
+        has_more_blocks: true,
+        ..
+      },
+    ) => AgentState::ExecuteBatch,
+    (
+      AgentState::ExecuteBatch,
+      AgentEvent::BlockCompleted {
+        has_more_blocks: false,
+        ..
+      },
+    ) => AgentState::CallLlm,
     (AgentState::CallLlm, AgentEvent::IterationLimit { limit }) => {
       AgentState::Failed(AgentFailure {
         stage: FailureStage::IterationLimit,
@@ -232,8 +340,15 @@ pub(super) enum LoopAction {
   StorePreamble,
   /// Run one completion turn.
   CallLlm,
-  /// Trace and return the terminal result.
-  Finish(AgentResult),
+  /// Resolve snapshot prechecks, classify calls, and plan the pending batch.
+  PrepareBatch,
+  /// Execute one planned batch block in the workflow.
+  ExecuteBlock {
+    /// Index of the block in the current batch plan.
+    block_index: usize,
+  },
+  /// Trace and return the terminal internal result.
+  Finish(AgentLoopResult),
 }
 
 /// Mutable machine state owned by the workflow.
@@ -247,14 +362,16 @@ pub(super) struct AgentLoopMachine {
   iteration: u32,
   usage: UsageSummary,
   last_message_id: Option<MessageId>,
-  last_final_message: Option<FinalMessage>,
   max_turns: u32,
+  pending_calls: Vec<crate::agent::llm::LlmToolCall>,
+  batch_plan: Option<BatchPlan>,
+  next_block: usize,
   #[cfg(test)]
   checkpoint_calls: u32,
 }
 
 impl AgentLoopMachine {
-  /// Builds the machine for one turn.
+  /// Builds the machine for one workflow run.
   pub(super) fn new(
     agent_id: AgentId,
     session_id: SessionId,
@@ -271,8 +388,10 @@ impl AgentLoopMachine {
       iteration: 0,
       usage: UsageSummary::default(),
       last_message_id: None,
-      last_final_message: None,
       max_turns,
+      pending_calls: Vec::new(),
+      batch_plan: None,
+      next_block: 0,
       #[cfg(test)]
       checkpoint_calls: 0,
     }
@@ -293,6 +412,21 @@ impl AgentLoopMachine {
     &self.run_id
   }
 
+  /// Returns the calls of the completion turn waiting to be planned.
+  pub(super) fn pending_calls(&self) -> &[crate::agent::llm::LlmToolCall] {
+    &self.pending_calls
+  }
+
+  /// Returns the assistant message that requested the pending batch.
+  pub(super) fn batch_message_id(&self) -> Option<&str> {
+    self.last_message_id.as_deref()
+  }
+
+  /// Returns the planned batch currently being executed.
+  pub(super) const fn batch_plan(&self) -> Option<&BatchPlan> {
+    self.batch_plan.as_ref()
+  }
+
   /// Returns the next action to execute.
   pub(super) fn next_action(&mut self) -> LoopAction {
     match &self.state {
@@ -309,6 +443,10 @@ impl AgentLoopMachine {
         }
         LoopAction::CallLlm
       }
+      AgentState::PendingBatch => LoopAction::PrepareBatch,
+      AgentState::ExecuteBatch => LoopAction::ExecuteBlock {
+        block_index: self.next_block,
+      },
       AgentState::Stop | AgentState::Failed(_) => {
         LoopAction::Finish(self.take_result())
       }
@@ -316,21 +454,44 @@ impl AgentLoopMachine {
   }
 
   /// Applies `event` and reports the transition it produced.
-  pub(super) fn apply(&mut self, mut event: AgentEvent) -> Transition {
-    if let AgentEvent::LlmDone(output) = &mut event {
-      self.usage.add(&output.usage);
-      if let Some(message_id) = output.message_id.take() {
-        self.last_message_id = Some(message_id);
-      }
-      if let Some(final_message) = output.final_message.take() {
-        self.last_final_message = Some(final_message);
-      }
-      self.iteration = self.iteration.saturating_add(1);
-    }
-
+  pub(super) fn apply(&mut self, event: AgentEvent) -> Transition {
     let from = mem::replace(&mut self.state, AgentState::Start);
     let from_name = from.name();
-    self.state = next(from, event);
+    let state = next(from, &event);
+
+    match event {
+      AgentEvent::LlmDone(mut output) => {
+        self.usage.add(&output.usage);
+        if let Some(message_id) = output.message_id.take() {
+          self.last_message_id = Some(message_id);
+        }
+        self.iteration = self.iteration.saturating_add(1);
+        self.pending_calls = output.calls;
+        self.batch_plan = None;
+        self.next_block = 0;
+      }
+      AgentEvent::BatchPlanned(plan) => {
+        self.batch_plan = Some(plan);
+        self.pending_calls.clear();
+        self.next_block = 0;
+      }
+      AgentEvent::BlockCompleted {
+        block_index,
+        results,
+        ..
+      } => {
+        if let Some(plan) = &mut self.batch_plan {
+          plan.complete_block(block_index, &results);
+        }
+        self.next_block = block_index.saturating_add(1);
+      }
+      AgentEvent::Started
+      | AgentEvent::PreambleStored
+      | AgentEvent::Failed(_)
+      | AgentEvent::IterationLimit { .. } => {}
+    }
+
+    self.state = state;
 
     Transition {
       from: from_name,
@@ -339,13 +500,13 @@ impl AgentLoopMachine {
     }
   }
 
-  /// Takes the terminal result out of the machine.
+  /// Takes the terminal internal result out of the machine.
   ///
-  /// The state and the stored projections are moved, not cloned, because the
-  /// workflow calls this once per execution. The final message is returned
-  /// only when the state is `Stop`; on failure the projection is dropped even
-  /// if a previous turn produced one.
-  pub(super) fn take_result(&mut self) -> AgentResult {
+  /// The state and identifier are moved, not cloned, because the workflow
+  /// calls this once per execution. The message identifier is returned only
+  /// when the state is `Stop`; on failure it is dropped even if a previous
+  /// turn produced one.
+  pub(super) fn take_result(&mut self) -> AgentLoopResult {
     let state = mem::replace(&mut self.state, AgentState::Start);
     let (status, failure) = match state {
       AgentState::Stop => (AgentStatus::Stopped, None),
@@ -360,13 +521,12 @@ impl AgentLoopMachine {
       ),
     };
 
-    AgentResult {
+    AgentLoopResult {
       status,
       usage: self.usage,
       iterations: self.iteration,
-      final_message_id: self.last_message_id.take(),
-      final_message: if status == AgentStatus::Stopped {
-        self.last_final_message.take()
+      message_id: if status == AgentStatus::Stopped {
+        self.last_message_id.take()
       } else {
         None
       },
@@ -450,25 +610,23 @@ pub(super) fn trace_transition(
 }
 
 /// Traces the successful end of the loop.
-pub(super) fn trace_stop(ctx: &TraceContext<'_>, result: &AgentResult) {
-  let final_message_len = result
-    .final_message
-    .as_ref()
-    .map(|message| message.text.len());
-
+pub(super) fn trace_stop(ctx: &TraceContext<'_>, result: &AgentLoopResult) {
   tracing::info!(
     agent_id = ctx.agent_id,
     session_id = ctx.session_id,
     run_id = ctx.run_id,
     turn = ctx.turn,
     iterations = result.iterations,
-    final_message_id = ?result.final_message_id,
-    final_message_len = ?final_message_len,
+    message_id = ?result.message_id,
     "agent loop stopped"
   );
 }
 
-/// Traces the failed end of the loop.
+/// Traces the failed end of the loop without its free-form cause.
+///
+/// The stage, attempt budget, and correlation identifiers are enough to
+/// locate a failure; the human-readable cause may contain provider or tool
+/// diagnostics and stays out of traces.
 pub(super) fn trace_failure(ctx: &TraceContext<'_>, failure: &AgentFailure) {
   tracing::error!(
     agent_id = ctx.agent_id,
@@ -476,7 +634,6 @@ pub(super) fn trace_failure(ctx: &TraceContext<'_>, failure: &AgentFailure) {
     run_id = ctx.run_id,
     turn = ctx.turn,
     stage = ?failure.stage,
-    cause = %failure.cause,
     max_attempts = ?failure.max_attempts,
     "agent loop failed"
   );
@@ -504,13 +661,7 @@ mod tests {
   }
 
   fn stop_output() -> LlmTurnOutput {
-    LlmTurnOutput {
-      final_message: Some(FinalMessage {
-        text: "answer".to_owned(),
-        ..FinalMessage::default()
-      }),
-      ..output()
-    }
+    output()
   }
 
   #[rstest]
@@ -532,14 +683,14 @@ mod tests {
     #[case] event: AgentEvent,
     #[case] expected: &str,
   ) {
-    let next = next(state, event);
+    let next = next(state, &event);
 
     assert_eq!(next.name(), expected);
   }
 
   #[test]
   fn invalid_transition_fails_with_the_machine_stage() {
-    let next = next(AgentState::Start, AgentEvent::PreambleStored);
+    let next = next(AgentState::Start, &AgentEvent::PreambleStored);
 
     match next {
       AgentState::Failed(failure) => {
@@ -554,12 +705,12 @@ mod tests {
   #[test]
   fn terminal_states_ignore_events() {
     assert_eq!(
-      next(AgentState::Stop, AgentEvent::Started),
+      next(AgentState::Stop, &AgentEvent::Started),
       AgentState::Stop
     );
     let failure = failure(FailureStage::Llm);
     assert_eq!(
-      next(AgentState::Failed(failure.clone()), AgentEvent::Started),
+      next(AgentState::Failed(failure.clone()), &AgentEvent::Started),
       AgentState::Failed(failure)
     );
   }
@@ -575,7 +726,7 @@ mod tests {
   }
 
   #[test]
-  fn happy_path_reaches_stop_with_the_final_message() {
+  fn happy_path_reaches_stop_with_the_message_id() {
     let mut machine = machine();
 
     assert_eq!(
@@ -598,12 +749,8 @@ mod tests {
     assert_eq!(result.status, AgentStatus::Stopped);
     assert_eq!(result.iterations, 1);
     assert_eq!(
-      result.final_message_id.as_deref(),
+      result.message_id.as_deref(),
       Some("01JGFJJZ00AAAAAAAAAAAAAAAA")
-    );
-    assert_eq!(
-      result.final_message.map(|message| message.text),
-      Some("answer".to_owned())
     );
     assert!(result.failure.is_none());
   }
@@ -658,7 +805,7 @@ mod tests {
   }
 
   #[test]
-  fn failed_result_has_no_final_message() {
+  fn failed_result_has_no_message_id() {
     let mut machine = machine();
     machine.apply(AgentEvent::Started);
     machine.apply(AgentEvent::PreambleStored);
@@ -667,7 +814,7 @@ mod tests {
     let result = machine.take_result();
 
     assert_eq!(result.status, AgentStatus::Failed);
-    assert!(result.final_message.is_none());
+    assert!(result.message_id.is_none());
     let failure = result.failure.expect("the loop failed");
     assert_eq!(failure.stage, FailureStage::Llm);
     assert_eq!(failure.max_attempts, Some(2));
@@ -694,7 +841,7 @@ mod tests {
   }
 
   #[test]
-  fn agent_result_serializes_without_rig_types() {
+  fn internal_result_serializes_without_content() {
     let mut machine = machine();
     machine.apply(AgentEvent::Started);
     machine.apply(AgentEvent::PreambleStored);
@@ -705,21 +852,97 @@ mod tests {
 
     assert_eq!(json.get("status"), Some(&serde_json::json!("stopped")));
     assert_eq!(
-      json
-        .get("final_message")
-        .and_then(|message| message.get("text")),
-      Some(&serde_json::json!("answer"))
+      json.get("message_id"),
+      Some(&serde_json::json!("01JGFJJZ00AAAAAAAAAAAAAAAA"))
     );
+    assert!(json.get("final_message").is_none());
+    assert!(json.get("text").is_none());
+    assert!(json.get("reasoning").is_none());
     assert!(json.get("choice").is_none());
     assert!(json.get("origin").is_none());
     assert!(json.get("raw").is_none());
     assert!(json.get("stop").is_none());
-    assert!(
-      json
-        .get("final_message")
-        .and_then(|message| message.get("tool_calls"))
-        .is_none()
+  }
+
+  #[test]
+  fn old_internal_result_reads_the_old_identifier_and_ignores_content() {
+    let old = serde_json::json!({
+      "status": "stopped",
+      "usage": {
+        "input_tokens": 7
+      },
+      "iterations": 1,
+      "final_message_id": "01JGFJJZ00AAAAAAAAAAAAAAAA",
+      "final_message": {
+        "text": "old answer",
+        "reasoning": "old thinking"
+      },
+      "failure": null
+    });
+
+    let restored: AgentLoopResult =
+      serde_json::from_value(old).expect("old histories still deserialize");
+
+    assert_eq!(restored.status, AgentStatus::Stopped);
+    assert_eq!(restored.usage.input_tokens, Some(7));
+    assert_eq!(
+      restored.message_id.as_deref(),
+      Some("01JGFJJZ00AAAAAAAAAAAAAAAA")
     );
+    let json = serde_json::to_value(&restored).expect("result serializes");
+    assert!(json.get("final_message_id").is_none());
+    assert!(json.get("final_message").is_none());
+  }
+
+  #[test]
+  fn public_result_does_not_expose_the_internal_message_id() {
+    let result = AgentResult {
+      status: AgentStatus::Stopped,
+      usage: UsageSummary::default(),
+      iterations: 1,
+      final_message: Some(FinalMessage {
+        text: "answer".to_owned(),
+        reasoning: None,
+      }),
+      failure: None,
+    };
+
+    let json = serde_json::to_value(&result).expect("result serializes");
+    assert!(json.get("final_message_id").is_none());
+    assert!(json.get("message_id").is_none());
+    assert!(json.get("final_message").is_some());
+    assert!(!format!("{result:?}").contains("message_id"));
+  }
+
+  #[test]
+  fn old_public_result_ignores_the_removed_identifier() {
+    let old = serde_json::json!({
+      "status": "stopped",
+      "usage": {
+        "input_tokens": 3
+      },
+      "iterations": 1,
+      "final_message_id": "01JGFJJZ00AAAAAAAAAAAAAAAA",
+      "final_message": {
+        "text": "the answer",
+        "reasoning": "thinking"
+      },
+      "failure": null
+    });
+
+    let restored: AgentResult =
+      serde_json::from_value(old).expect("old public results deserialize");
+
+    assert_eq!(restored.status, AgentStatus::Stopped);
+    let message = restored
+      .final_message
+      .as_ref()
+      .expect("the projection is kept");
+    assert_eq!(message.text, "the answer");
+    assert_eq!(message.reasoning.as_deref(), Some("thinking"));
+    let json = serde_json::to_value(&restored).expect("result serializes");
+    assert!(json.get("final_message_id").is_none());
+    assert!(json.get("message_id").is_none());
   }
 
   #[test]
@@ -749,10 +972,11 @@ mod tests {
         "cause": "boom"
       }
     });
-    let restored: AgentResult =
+    let restored: AgentLoopResult =
       serde_json::from_value(old).expect("old results deserialize");
     let failure = restored.failure.expect("the old result failed");
     assert_eq!(failure.max_attempts, None);
+    assert!(restored.message_id.is_none());
   }
 
   #[test]
@@ -762,20 +986,15 @@ mod tests {
     let mut machine = machine();
     let started = machine.apply(AgentEvent::Started);
     machine.apply(AgentEvent::PreambleStored);
-    machine.apply(AgentEvent::LlmDone(LlmTurnOutput {
-      final_message: Some(FinalMessage {
-        text: "SENSITIVE-ANSWER".to_owned(),
-        ..FinalMessage::default()
-      }),
-      ..stop_output()
-    }));
+    machine.apply(AgentEvent::LlmDone(stop_output()));
 
     // Act
     let result = machine.take_result();
     let ctx = machine.trace_context();
     trace_transition(&ctx, &started);
     trace_stop(&ctx, &result);
-    let failure = failure(FailureStage::Llm);
+    let mut failure = failure(FailureStage::Llm);
+    failure.cause = "SENSITIVE-CAUSE".to_owned();
     trace_failure(&ctx, &failure);
 
     // Assert
@@ -797,19 +1016,217 @@ mod tests {
       .find(|event| event.message == "agent loop stopped")
       .expect("the stop is traced");
     assert_eq!(
-      stop.field("final_message_id"),
+      stop.field("message_id"),
       Some("Some(\"01JGFJJZ00AAAAAAAAAAAAAAAA\")")
     );
-    assert!(stop.field("final_message_len").is_some());
+    assert!(stop.field("final_message_len").is_none());
 
     let failed = events
       .iter()
       .find(|event| event.message == "agent loop failed")
       .expect("the failure is traced");
     assert_eq!(failed.field("stage"), Some("Llm"));
-    assert_eq!(failed.field("cause"), Some("boom"));
+    assert!(failed.field("cause").is_none());
     assert_eq!(failed.field("max_attempts"), Some("Some(2)"));
 
     assert!(!collector.contains_text("SENSITIVE-ANSWER"));
+    assert!(!collector.contains_text("SENSITIVE-CAUSE"));
+  }
+
+  fn tool_call_output(id: &str) -> LlmTurnOutput {
+    LlmTurnOutput {
+      message_id: Some("01JGFJJZ00AAAAAAAAAAAAAAAA".to_owned()),
+      calls: vec![crate::agent::llm::LlmToolCall {
+        id: id.to_owned(),
+        name: "search".to_owned(),
+        valid: true,
+      }],
+      ..LlmTurnOutput::default()
+    }
+  }
+
+  fn plan_with_two_blocks() -> BatchPlan {
+    use crate::{
+      ToolFailurePolicy,
+      tools::{Concurrency, ToolKind, batch::BatchCall},
+    };
+
+    BatchPlan::new(
+      vec![
+        BatchCall::new(
+          "call-a",
+          "search",
+          true,
+          true,
+          true,
+          Some(ToolKind::Activity),
+          Some(Concurrency::Safe),
+        ),
+        BatchCall::new(
+          "call-b",
+          "write",
+          true,
+          true,
+          true,
+          Some(ToolKind::Activity),
+          Some(Concurrency::Unsafe),
+        ),
+      ],
+      ToolFailurePolicy::Stop,
+    )
+  }
+
+  #[test]
+  fn tool_calls_pass_through_pending_batch_and_execute_blocks() {
+    let mut machine = machine();
+    machine.apply(AgentEvent::Started);
+    machine.apply(AgentEvent::PreambleStored);
+
+    assert!(matches!(machine.next_action(), LoopAction::CallLlm));
+    machine.apply(AgentEvent::LlmDone(tool_call_output("call-a")));
+    assert_eq!(machine.next_action(), LoopAction::PrepareBatch);
+    assert_eq!(machine.pending_calls().len(), 1);
+    assert_eq!(
+      machine.pending_calls().first().map(|call| call.id.as_str()),
+      Some("call-a")
+    );
+
+    let plan = plan_with_two_blocks();
+    machine.apply(AgentEvent::BatchPlanned(plan));
+    assert_eq!(
+      machine.next_action(),
+      LoopAction::ExecuteBlock { block_index: 0 }
+    );
+
+    machine.apply(AgentEvent::BlockCompleted {
+      block_index: 0,
+      results: vec![BatchCallResult::new(
+        0,
+        crate::tools::store::ToolResultStatus::Success,
+      )],
+      has_more_blocks: true,
+    });
+    assert_eq!(
+      machine.next_action(),
+      LoopAction::ExecuteBlock { block_index: 1 }
+    );
+
+    machine.apply(AgentEvent::BlockCompleted {
+      block_index: 1,
+      results: vec![BatchCallResult::new(
+        1,
+        crate::tools::store::ToolResultStatus::Error,
+      )],
+      has_more_blocks: false,
+    });
+    assert!(matches!(machine.next_action(), LoopAction::CallLlm));
+    assert_eq!(machine.iteration, 1);
+  }
+
+  #[test]
+  fn iteration_limit_counts_completion_turns_across_tool_batches() {
+    let mut machine = AgentLoopMachine::new(
+      "agent".to_owned(),
+      "session".to_owned(),
+      "run".to_owned(),
+      0,
+      2,
+    );
+    machine.apply(AgentEvent::Started);
+    machine.apply(AgentEvent::PreambleStored);
+
+    for _ in 0..2 {
+      machine.apply(AgentEvent::LlmDone(tool_call_output("call-a")));
+      machine.apply(AgentEvent::BatchPlanned(plan_with_two_blocks()));
+      machine.apply(AgentEvent::BlockCompleted {
+        block_index: 0,
+        results: vec![BatchCallResult::new(
+          0,
+          crate::tools::store::ToolResultStatus::Success,
+        )],
+        has_more_blocks: true,
+      });
+      machine.apply(AgentEvent::BlockCompleted {
+        block_index: 1,
+        results: vec![BatchCallResult::new(
+          1,
+          crate::tools::store::ToolResultStatus::Success,
+        )],
+        has_more_blocks: false,
+      });
+    }
+
+    assert_eq!(
+      machine.next_action(),
+      LoopAction::Transition(AgentEvent::IterationLimit { limit: 2 })
+    );
+    machine.apply(AgentEvent::IterationLimit { limit: 2 });
+    let LoopAction::Finish(result) = machine.next_action() else {
+      panic!("the iteration limit must finish the loop");
+    };
+    assert_eq!(result.status, AgentStatus::Failed);
+    let failure = result.failure.expect("the loop failed");
+    assert_eq!(failure.stage, FailureStage::IterationLimit);
+    assert_eq!(machine.iteration, 2);
+  }
+
+  #[test]
+  fn empty_tool_turn_stops_and_returns_the_message_id() {
+    let mut machine = machine();
+    machine.apply(AgentEvent::Started);
+    machine.apply(AgentEvent::PreambleStored);
+    machine.apply(AgentEvent::LlmDone(output()));
+
+    let LoopAction::Finish(result) = machine.next_action() else {
+      panic!("an empty tool turn must finish");
+    };
+    assert_eq!(result.status, AgentStatus::Stopped);
+    assert_eq!(
+      result.message_id.as_deref(),
+      Some("01JGFJJZ00AAAAAAAAAAAAAAAA")
+    );
+  }
+
+  #[test]
+  fn failed_tool_batch_transitions_to_failed() {
+    let mut machine = machine();
+    machine.apply(AgentEvent::Started);
+    machine.apply(AgentEvent::PreambleStored);
+    machine.apply(AgentEvent::LlmDone(tool_call_output("call-a")));
+    machine.apply(AgentEvent::Failed(failure(FailureStage::Machine)));
+
+    assert_eq!(
+      machine.next_action(),
+      LoopAction::Finish(machine_result_failed())
+    );
+  }
+
+  fn machine_result_failed() -> AgentLoopResult {
+    AgentLoopResult {
+      status: AgentStatus::Failed,
+      usage: UsageSummary::default(),
+      iterations: 1,
+      message_id: None,
+      failure: Some(failure(FailureStage::Machine)),
+    }
+  }
+
+  #[rstest]
+  #[case(AgentState::CallLlm, true, "pending_batch")]
+  #[case(AgentState::CallLlm, false, "stop")]
+  #[case(AgentState::PendingBatch, true, "execute_batch")]
+  fn batch_transitions_are_explicit(
+    #[case] state: AgentState,
+    #[case] has_calls: bool,
+    #[case] expected: &str,
+  ) {
+    let event = match (state.name(), has_calls) {
+      ("pending_batch", _) => AgentEvent::BatchPlanned(plan_with_two_blocks()),
+      ("call_llm", true) => AgentEvent::LlmDone(tool_call_output("call-a")),
+      ("call_llm", false) => AgentEvent::LlmDone(output()),
+      _ => unreachable!("test matrix covers only supported inputs"),
+    };
+
+    assert_eq!(next(state, &event).name(), expected);
   }
 }

@@ -1,0 +1,11 @@
+error[E0603]: module `activities` is private
+ --> tests/ui/fail/private_activities.rs:1:25
+  |
+1 | use carisa_core::tools::activities::ToolExecutionInput;
+  |                         ^^^^^^^^^^ private module
+  |
+note: the module `activities` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod activities;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^

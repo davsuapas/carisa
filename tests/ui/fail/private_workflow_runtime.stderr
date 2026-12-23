@@ -1,0 +1,19 @@
+error[E0432]: unresolved import `carisa_core::tools::workflow_runtime::ToolRuntime`
+ --> tests/ui/fail/private_workflow_runtime.rs:1:5
+  |
+1 | use carisa_core::tools::workflow_runtime::ToolRuntime;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-----------
+  |                                           |
+  |                                           no `ToolRuntime` in `tools::workflow_runtime`
+
+error[E0603]: module `workflow_runtime` is private
+ --> tests/ui/fail/private_workflow_runtime.rs:1:25
+  |
+1 | use carisa_core::tools::workflow_runtime::ToolRuntime;
+  |                         ^^^^^^^^^^^^^^^^ private module
+  |
+note: the module `workflow_runtime` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod workflow_runtime;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

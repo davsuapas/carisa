@@ -1,0 +1,5 @@
+error: `concurrency` is not allowed on workflow tools
+  --> tests/ui/fail/workflow_classifier.rs:24:3
+   |
+24 |   concurrency = classify
+   |   ^^^^^^^^^^^

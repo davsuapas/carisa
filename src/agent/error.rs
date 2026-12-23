@@ -129,6 +129,17 @@ pub enum WorkflowError {
     #[source]
     source: WorkflowGetResultError,
   },
+  /// The loop stopped but its final message could not be read from storage.
+  ///
+  /// This is a result-layer failure, distinct from a loop failure, and never
+  /// exposes the internal message identifier.
+  #[error("failed to read the final message for `{agent_id}`: {reason}")]
+  FinalMessage {
+    /// Agent whose loop stopped.
+    agent_id: AgentId,
+    /// Short, content-free description of why the message is unavailable.
+    reason: String,
+  },
   /// The workflow could not be registered on the worker.
   #[error("failed to register the agent loop workflow: {source}")]
   Registration {

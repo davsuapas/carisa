@@ -15,6 +15,19 @@
 //! can be marked to load automatically. Build skills separately and pass
 //! them to the corresponding builder fields.
 //!
+//! An agent may declare tool names with `.tools([...])`, supply per-agent
+//! defaults through `.tool_config(ToolConfig::default()...)`, and override the
+//! platform failure policy with `.tool_failure_policy(...)`. Tool defaults
+//! resolve property by property from tool to agent to platform to built-in
+//! default (`timeout = "5s"`, `max_output = "8KiB"`, `retries = 3`); a
+//! failure-policy override replaces the platform value completely for this
+//! agent only, and the default when neither level declares one is `continue`.
+//! Tools declared on an agent are always enabled and carry no skill hints;
+//! tools declared only by skills are enabled when a declaring skill is loaded
+//! at the start of the turn (initially platform skills with `always_load`).
+//! See [`crate::tools`] for the complete tool authoring and configuration
+//! guide, including complete examples.
+//!
 //! ```rust
 //! use carisa_core::{AgentBuilder, AgentModel, DomainSkillBuilder};
 //!
@@ -107,19 +120,16 @@
 //! - [`AgentResult::status`] is [`AgentStatus::Stopped`] when the model
 //!   answered, or [`AgentStatus::Failed`] when the loop could not finish.
 //! - [`AgentResult::final_message`] carries the answer text and reasoning; it
-//!   is set only when the status is `Stopped`.
-//! - [`AgentResult::final_message_id`] names the raw rig message kept in
-//!   session storage.
+//!   is set only when the status is `Stopped`. The client result layer
+//!   resolves it from the stored assistant message before returning the value.
 //! - [`AgentResult::usage`] accumulates token counts and cost.
 //! - [`AgentResult::failure`] explains a `Failed` status without prompt or
 //!   response content.
 //!
-//! A result never contains tool calls: the request does not advertise tools,
-//! so a provider that returns them fails the turn. A `Failed` status therefore
-//! means the loop produced no answer, not that a tool step is pending.
-//! `iterations` is 1 on success and 0 on failure, because a workflow consumes
-//! exactly one turn today. `max_turns` is reserved for the conversation
-//! and signal phase and is not reached without tools.
+//! A result never contains raw rig messages, provider items, or tool calls. A
+//! `Failed` status means the loop produced no answer rather than a pending
+//! step. `iterations` counts completion turns applied across tool batches;
+//! `max_turns` limits those completion turns and is not reset when tools run.
 //!
 //! [`AgentResult`] is `#[non_exhaustive]`: inspect it, do not build it.
 //!

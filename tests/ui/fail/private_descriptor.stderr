@@ -1,0 +1,11 @@
+error[E0603]: module `descriptor` is private
+ --> tests/ui/fail/private_descriptor.rs:2:25
+  |
+2 | use carisa_core::tools::descriptor::CanonicalName;
+  |                         ^^^^^^^^^^ private module
+  |
+note: the module `descriptor` is defined here
+ --> src/tools.rs
+  |
+  | mod descriptor;
+  | ^^^^^^^^^^^^^^

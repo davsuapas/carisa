@@ -204,9 +204,11 @@ pub(super) fn request_with_history(
   generation: &Generation,
   preamble: &Message,
   history: Vec<Message>,
+  tools: Vec<rig_core::completion::ToolDefinition>,
 ) -> CompletionRequest {
-  let request =
-    CompletionRequest::from(history).preamble(system_content(preamble));
+  let request = CompletionRequest::from(history)
+    .preamble(system_content(preamble))
+    .tools(tools);
   apply_generation(request, generation)
 }
 

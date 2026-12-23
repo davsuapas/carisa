@@ -1,0 +1,5 @@
+error: `concurrency` expects `safe`, `unsafe`, or a classifier function path
+  --> tests/ui/fail/invalid_idempotency_activity.rs:17:3
+   |
+17 |   concurrency = "safe"
+   |   ^^^^^^^^^^^

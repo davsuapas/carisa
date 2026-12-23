@@ -33,6 +33,11 @@ Read the real signatures, doc comments, `tests.rs` and `examples/` there.
 - `skill/`: builders, manager.
 - `identity`: shared identifiers.
 
+# Public API
+
+- Expose only user-needed API; keep internals private/`pub(crate)`. Audit `pub use`, `pub mod`, public fields, and dependency types in public signatures: crate-root-reachable API must be intended only.
+- Every platform/agent setting, including builder-exposed config, must be consumed at runtime; always verify.
+
 # Performance and memory
 
 This section outranks style and brevity.
@@ -163,6 +168,7 @@ This section outranks style and brevity.
 
 # Code analysis
 
+- **Lint exceptions: only `#[expect]`, only if unfixable; ask if not obvious.**
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo doc --no-deps`
 - `cargo check` (decide whether parameters are needed)
@@ -170,8 +176,6 @@ This section outranks style and brevity.
 
 # Preferred crates and tools
 
-- `derive_builder` for the Builder pattern; do not hand-implement.
-- `thiserror` for library error types.
 - `crossbeam::channel` instead of `std::sync::mpsc` for `select!`, timeouts, or bidirectional channels.
 - `include_str!()` / `include_bytes!()` to embed assets, not runtime reads.
 - `dbg!()` during development instead of `println!("{:?}", ...)`.

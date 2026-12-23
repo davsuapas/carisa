@@ -110,15 +110,21 @@
 //!   Markdown.
 //! - [`memory`]: durable session history. It defines the storage abstraction
 //!   and provides in-memory and Redis implementations.
+//! - [`tools`]: tool authoring contracts, default tool configuration, failure
+//!   policy, and declarations on platforms, agents, and skills.
 //! - [`identity`]: shared agent and session identifier aliases, plus ULID
 //!   generation for new sessions.
 //!
 //! The most used types are re-exported at the crate root.
 
+#[cfg(test)]
+extern crate self as carisa_core;
+
 pub mod agent;
 pub mod identity;
 pub mod memory;
 pub mod skill;
+pub mod tools;
 
 pub use agent::{
   Agent, AgentBuilder, AgentModel, AgentModelBuilder, AgentPlatform,
@@ -133,3 +139,4 @@ pub use skill::{
   DomainSkill, DomainSkillBuilder, LoadSkillError, MarkdownSkillError,
   PlatformSkill, PlatformSkillBuilder, SkillMetadata,
 };
+pub use tools::{ToolConfig, ToolConfigError, ToolFailurePolicy};

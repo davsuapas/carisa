@@ -1,28 +1,29 @@
 //! Activity that runs one completion turn and persists its message.
 //!
-//! The activity owns the active log storage and the worker-local registry of
-//! agent runtimes, exactly like the preamble activity. Its input carries only
-//! deterministic identifiers, so a retry writes the same message identifier
-//! and the backend deduplicates it.
+//! The activity owns the active log storage, the worker-local registry of
+//! agent runtimes, and the compiled tool registry. Its input carries only
+//! deterministic identifiers and the small run tool snapshot, so a retry
+//! writes the same message identifier and the backend deduplicates it.
 //!
 //! # Streaming and heartbeats
 //!
 //! The model streams its reply. Text and reasoning fragments go to a
-//! [`ChunkSink`]; today that is [`MemorySink`], which only accumulates. A
-//! later phase can replace it with a channel that forwards fragments to a
-//! caller without touching the activity. The stream loop records a Temporal
+//! [`ChunkSink`]; production uses a no-op sink, while tests may use
+//! [`MemorySink`] to inspect fragments. The stream loop records a Temporal
 //! heartbeat at most every half of the activity heartbeat timeout, starting
 //! with the first item, so a stalled provider is detected while the stream is
 //! open. This is a cheap local guard: the SDK already throttles heartbeats to
 //! `heartbeat_timeout * 0.8`, so it is not the only limit.
 //!
-//! # A turn is never a tool call
+//! # Tools and turn classification
 //!
-//! The request does not advertise tools, so a response that carries tool calls
-//! is a failed turn, not a step of the loop. The activity classifies the reply
-//! before appending anything: a turn that fails classification is rejected
-//! without retrying and nothing is persisted, because an assistant message
-//! with tool calls would leave the history unusable for any later turn.
+//! The activity announces every tool in the run snapshot, including disabled
+//! ones, with its Rig definition and skill hints when the catalog carries
+//! them. Provider failures, aborted or filtered turns, and duplicate call
+//! identifiers fail before anything is persisted. Tool calls with unique
+//! identifiers are validated against the announced schema and stored with
+//! the raw assistant message; an unknown tool or invalid arguments are
+//! marked invalid in the output instead of failing the turn.
 //!
 //! # Failure and idempotency
 //!
@@ -30,13 +31,18 @@
 //! appended after the reply is fully folded and classified. Storage and
 //! transport failures are marked retryable according to their own verdicts;
 //! an unknown agent and a rejected turn are not. Because the message
-//! identifier is deterministic, a retry first checks the active partition
-//! and returns the saved result without calling the model again. The result
-//! metadata is stored with the message, so a worker crash after the append
-//! does not lose usage or the final-message projection. After writing, the
-//! storage reports whether that write inserted the message. Only a duplicate
-//! write triggers a read-back, so concurrent attempts return the result that
-//! won the idempotent insert without adding a read to the normal path.
+//! identifier is deterministic, a retry checks the active partition, returns
+//! the saved result without calling the model again, and recalculates call
+//! validity from the stored message with the same schemas. The result
+//! metadata carries only the identifier, usage, and per-call id, name, and
+//! validity, so text, reasoning, arguments, and results never cross the
+//! activity boundary or enter Event History. Failures cross that boundary
+//! only as a short stable code; traces record only that code and correlation
+//! metadata, never the raw diagnostic or cause.
+//! After writing, the storage reports whether that write inserted the
+//! message. Only a duplicate write triggers a read-back, so concurrent
+//! attempts return the result that won the idempotent insert without adding a
+//! read to the normal path.
 //!
 //! Tracing reports correlation identifiers, token counts, latency, and a tool
 //! count, never prompt or response text.
@@ -49,7 +55,7 @@
 )]
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   fmt,
   sync::Arc,
   time::{Duration, Instant},
@@ -58,7 +64,9 @@ use std::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use rig_core::{
-  completion::{CompletionResponse, Message},
+  completion::{
+    CompletionResponse, Message, ToolDefinition, message::AssistantMessage,
+  },
   error::ProviderError,
   streaming::{Item, StreamEvent},
 };
@@ -69,7 +77,7 @@ use thiserror::Error as ThisError;
 use crate::{
   agent::{
     llm::{
-      LlmTurnInput, LlmTurnOutput, classify_response, final_message,
+      LlmToolCall, LlmTurnInput, LlmTurnOutput, TurnFailure, classify_response,
       usage_summary,
     },
     runtime::AgentRuntime,
@@ -77,6 +85,11 @@ use crate::{
   identity::AgentId,
   memory::session::{
     AppendOutcome, Etiqueta, LogError, LogMessage, LogStorage,
+  },
+  tools::{
+    catalog::ToolSnapshot,
+    registry::{RegistryError, ToolRegistry},
+    store::{self, StoreError},
   },
 };
 
@@ -97,12 +110,14 @@ pub(super) trait ChunkSink: Send {
 /// It intentionally exposes no public accessor: the completion response is
 /// the source of truth for the stored message, so the accumulated text is
 /// only inspected by tests today.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(super) struct MemorySink {
   text: String,
   reasoning: String,
 }
 
+#[cfg(test)]
 impl MemorySink {
   /// Creates an empty accumulator.
   pub(super) const fn new() -> Self {
@@ -125,14 +140,20 @@ impl MemorySink {
   }
 }
 
+#[cfg(test)]
 impl ChunkSink for MemorySink {
   fn text(&mut self, chunk: &str) {
     self.text.push_str(chunk);
   }
-
   fn reasoning(&mut self, chunk: &str) {
     self.reasoning.push_str(chunk);
   }
+}
+
+impl ChunkSink for () {
+  fn text(&mut self, _chunk: &str) {}
+
+  fn reasoning(&mut self, _chunk: &str) {}
 }
 
 /// Heartbeat boundary, abstracted so tests can run without an activity
@@ -163,6 +184,7 @@ impl Heartbeat for ActivityHeartbeat {
 pub struct LlmActivities {
   storage: Arc<dyn LogStorage>,
   runtimes: Arc<HashMap<AgentId, Arc<AgentRuntime>>>,
+  registry: Arc<ToolRegistry>,
 }
 
 impl fmt::Debug for LlmActivities {
@@ -176,8 +198,13 @@ impl LlmActivities {
   pub(in crate::agent) fn new(
     storage: Arc<dyn LogStorage>,
     runtimes: Arc<HashMap<AgentId, Arc<AgentRuntime>>>,
+    registry: Arc<ToolRegistry>,
   ) -> Self {
-    Self { storage, runtimes }
+    Self {
+      storage,
+      runtimes,
+      registry,
+    }
   }
 
   /// Runs one completion turn and persists the assistant message.
@@ -203,16 +230,24 @@ impl LlmActivities {
     heartbeat: &impl Heartbeat,
     interval: Duration,
   ) -> Result<LlmTurnOutput, LlmFailure> {
+    input.tools().verify_against(&self.registry)?;
+    let definitions = announced_definitions(input.tools(), &self.registry)?;
+
     if let Some(stored) = self
       .storage
-      .find_active_message(
+      .find_active_record(
         input.agent_id(),
         input.session_id(),
         input.message_id(),
       )
       .await?
     {
-      return stored_output(input, &stored);
+      let stored = stored.into_message().ok_or_else(|| {
+        LlmFailure::StoredOutputMismatch {
+          message_id: input.message_id().to_owned(),
+        }
+      })?;
+      return stored_output(input, &stored, &self.registry);
     }
 
     let runtime = self.runtimes.get(input.agent_id()).ok_or_else(|| {
@@ -221,10 +256,11 @@ impl LlmActivities {
       }
     })?;
 
-    let history = self
+    let records = self
       .storage
-      .history(input.agent_id(), input.session_id())
+      .active_records(input.agent_id(), input.session_id())
       .await?;
+    let history = store::project_history(records, Some(input.tools()))?;
     let history_messages = history.len();
     tracing::info!(
       agent_id = input.agent_id(),
@@ -238,7 +274,7 @@ impl LlmActivities {
     );
 
     let started = Instant::now();
-    let mut stream = runtime.stream_llm(history)?;
+    let mut stream = runtime.stream_llm(history, definitions)?;
     let mut last_heartbeat: Option<Instant> = None;
 
     while let Some(item) = stream.next().await {
@@ -282,19 +318,22 @@ impl LlmActivities {
     response: &CompletionResponse,
   ) -> Result<LlmTurnOutput, LlmFailure> {
     let tool_count = response.tool_calls().count();
-    let classification = classify_response(response).map_err(|failure| {
-      LlmFailure::ContentRejected {
-        reason: failure.to_string(),
-      }
-    })?;
+    let classification =
+      classify_response(response).map_err(|failure| match failure {
+        TurnFailure::DuplicateCallIds => LlmFailure::DuplicateCallIds,
+        other @ TurnFailure::Failed { .. } => LlmFailure::ContentRejected {
+          reason: other.to_string(),
+        },
+      })?;
     let usage = usage_summary(&response.usage);
 
     let output = match response.message() {
       Some(message) => {
+        let calls = summarize_message(&message, input.tools(), &self.registry)?;
         let output = LlmTurnOutput {
           message_id: Some(input.message_id().to_owned()),
-          final_message: Some(final_message(response)),
           usage,
+          calls,
         };
         let completion_output =
           serde_json::to_string(&output).map_err(LogError::from)?;
@@ -307,7 +346,7 @@ impl LlmActivities {
         .with_completion_output(completion_output);
         let append_outcome = self
           .storage
-          .append(input.agent_id(), input.session_id(), vec![log])
+          .append(input.agent_id(), input.session_id(), vec![log.into()])
           .await?
           .into_iter()
           .next()
@@ -324,7 +363,7 @@ impl LlmActivities {
           AppendOutcome::AlreadyPresent { .. } => {
             let stored = self
               .storage
-              .find_active_message(
+              .find_active_record(
                 input.agent_id(),
                 input.session_id(),
                 input.message_id(),
@@ -333,14 +372,19 @@ impl LlmActivities {
               .ok_or_else(|| LlmFailure::StoredMessageMissing {
                 message_id: input.message_id().to_owned(),
               })?;
-            stored_output(input, &stored)?
+            let stored = stored.into_message().ok_or_else(|| {
+              LlmFailure::StoredOutputMismatch {
+                message_id: input.message_id().to_owned(),
+              }
+            })?;
+            stored_output(input, &stored, &self.registry)?
           }
         }
       }
       None => LlmTurnOutput {
         message_id: None,
-        final_message: None,
         usage,
+        calls: Vec::new(),
       },
     };
     let usage = output.usage;
@@ -376,6 +420,9 @@ impl LlmActivities {
 }
 
 /// Reconstructs an LLM activity result from its persisted message.
+///
+/// The call validity is recalculated from the stored assistant message with
+/// the schemas of the snapshot, never trusted from persisted metadata.
 #[expect(
   clippy::result_large_err,
   reason = "the failure mirrors rig's ProviderError and is converted into a \
@@ -384,6 +431,7 @@ impl LlmActivities {
 fn stored_output(
   input: &LlmTurnInput,
   stored: &LogMessage,
+  registry: &ToolRegistry,
 ) -> Result<LlmTurnOutput, LlmFailure> {
   if stored.etiqueta != Etiqueta::None
     || !matches!(stored.message.as_ref(), Message::Assistant(_))
@@ -399,17 +447,99 @@ fn stored_output(
       message_id: input.message_id().to_owned(),
     }
   })?;
-  let output: LlmTurnOutput =
+  let persisted: LlmTurnOutput =
     serde_json::from_str(serialized).map_err(LogError::from)?;
-  if output.message_id.as_deref() != Some(input.message_id())
-    || output.final_message.is_none()
-  {
+  if persisted.message_id.as_deref() != Some(input.message_id()) {
     return Err(LlmFailure::StoredOutputMismatch {
       message_id: input.message_id().to_owned(),
     });
   }
+  let calls =
+    summarize_message(stored.message.as_ref(), input.tools(), registry)?;
 
-  Ok(output)
+  Ok(LlmTurnOutput {
+    message_id: persisted.message_id,
+    usage: persisted.usage,
+    calls,
+  })
+}
+
+/// Builds the announced Rig definitions in snapshot order.
+#[expect(
+  clippy::result_large_err,
+  reason = "the failure is converted into a stable Temporal error"
+)]
+fn announced_definitions(
+  snapshot: &ToolSnapshot,
+  registry: &ToolRegistry,
+) -> Result<Vec<ToolDefinition>, LlmFailure> {
+  let mut definitions = Vec::with_capacity(snapshot.tools().len());
+  for tool in snapshot.tools() {
+    let registered = registry.get(tool.name()).ok_or_else(|| {
+      LlmFailure::ToolRegistry(RegistryError::UnknownTool {
+        name: tool.name().to_owned(),
+      })
+    })?;
+    definitions.push(registered.announced_definition(&tool.skill_hints()));
+  }
+  Ok(definitions)
+}
+
+/// Summarizes and validates every tool call of an assistant message.
+#[expect(
+  clippy::result_large_err,
+  reason = "the failure is converted into a stable Temporal error"
+)]
+fn summarize_message(
+  message: &Message,
+  snapshot: &ToolSnapshot,
+  registry: &ToolRegistry,
+) -> Result<Vec<LlmToolCall>, LlmFailure> {
+  let Message::Assistant(turn) = message else {
+    return Ok(Vec::new());
+  };
+  summarize_turn_calls(turn, snapshot, registry)
+}
+
+#[expect(
+  clippy::result_large_err,
+  reason = "the failure is converted into a stable Temporal error"
+)]
+fn summarize_turn_calls(
+  turn: &AssistantMessage,
+  snapshot: &ToolSnapshot,
+  registry: &ToolRegistry,
+) -> Result<Vec<LlmToolCall>, LlmFailure> {
+  let mut seen = HashSet::new();
+  let mut calls = Vec::new();
+  for call in turn.tool_calls() {
+    let id = call.id.to_string();
+    if !seen.insert(id.clone()) {
+      return Err(LlmFailure::DuplicateCallIds);
+    }
+    let name = call.function.name.as_str().to_owned();
+    let valid = call_is_valid(call, &name, snapshot, registry);
+    calls.push(LlmToolCall { id, name, valid });
+  }
+  Ok(calls)
+}
+
+/// Validates one call against the announced schema of a known snapshot tool.
+fn call_is_valid(
+  call: &rig_core::completion::message::ToolCall,
+  name: &str,
+  snapshot: &ToolSnapshot,
+  registry: &ToolRegistry,
+) -> bool {
+  if snapshot.tool(name).is_none() || call.function.invalid_arguments.is_some()
+  {
+    return false;
+  }
+  let Some(registered) = registry.get(name) else {
+    return false;
+  };
+  let arguments = serde_json::Value::Object(call.function.arguments.clone());
+  registered.validate_arguments(&arguments).is_ok()
 }
 
 #[activities]
@@ -417,8 +547,8 @@ impl LlmActivities {
   /// Runs one completion turn.
   ///
   /// The message identifier arrives in the input, so retries are idempotent.
-  /// A stream error never leaves a partial assistant message in the log, and a
-  /// turn that requests tools fails without persisting anything.
+  /// A stream error never leaves a partial assistant message in the log, and
+  /// duplicate call identifiers fail before persisting anything.
   ///
   /// # Errors
   ///
@@ -438,7 +568,7 @@ impl LlmActivities {
       .map_or(Duration::ZERO, |timeout| {
         timeout.checked_div(2).unwrap_or_default()
       });
-    let mut sink = MemorySink::new();
+    let mut sink = ();
     let heartbeat = ActivityHeartbeat { ctx };
 
     match self
@@ -447,21 +577,26 @@ impl LlmActivities {
     {
       Ok(output) => Ok(output),
       Err(error) => {
-        tracing::error!(
-          agent_id = input.agent_id(),
-          session_id = input.session_id(),
-          run_id = input.run_id(),
-          turn = input.turn(),
-          iteration = input.iteration(),
-          attempt,
-          error = %error,
-          retryable = error.is_retryable(),
-          "completion turn failed"
-        );
+        trace_failure(&input, attempt, &error);
         Err(error.into_activity_error())
       }
     }
   }
+}
+
+/// Traces a failed turn with correlation metadata and its stable code only.
+fn trace_failure(input: &LlmTurnInput, attempt: u32, error: &LlmFailure) {
+  tracing::error!(
+    agent_id = input.agent_id(),
+    session_id = input.session_id(),
+    run_id = input.run_id(),
+    turn = input.turn(),
+    iteration = input.iteration(),
+    attempt,
+    code = error.stable_code(),
+    retryable = error.is_retryable(),
+    "completion turn failed"
+  );
 }
 
 /// Failure that prevented a completion turn from returning a usable reply.
@@ -479,8 +614,8 @@ enum LlmFailure {
   /// The provider or transport failed.
   #[error(transparent)]
   Provider(#[from] ProviderError),
-  /// The provider failed, filtered, or aborted the turn, or requested tools
-  /// this loop never advertises.
+  /// The provider failed, filtered, or aborted the turn, or reported an
+  /// unknown stop reason.
   #[error("the provider rejected the turn: {reason}")]
   ContentRejected {
     /// Provider explanation.
@@ -516,6 +651,15 @@ enum LlmFailure {
     /// Identifier expected by the activity.
     message_id: String,
   },
+  /// The model requested two calls with the same identifier in one message.
+  #[error("the model requested duplicate tool call identifiers")]
+  DuplicateCallIds,
+  /// The snapshot and compiled tool registry do not match.
+  #[error(transparent)]
+  ToolRegistry(#[from] RegistryError),
+  /// The tool call journal could not be read or projected.
+  #[error(transparent)]
+  Store(#[from] StoreError),
 }
 
 impl From<String> for LlmFailure {
@@ -534,9 +678,11 @@ impl LlmFailure {
     match self {
       Self::UnknownAgent { .. }
       | Self::ContentRejected { .. }
+      | Self::DuplicateCallIds
       | Self::StoredOutputMissing { .. }
       | Self::StoredOutputMismatch { .. }
-      | Self::AppendOutcomeMismatch { .. } => false,
+      | Self::AppendOutcomeMismatch { .. }
+      | Self::ToolRegistry(_) => false,
       Self::Provider(error) => error.is_retryable(),
       Self::Heartbeat { .. } | Self::StoredMessageMissing { .. } => true,
       Self::Storage(error) => !matches!(
@@ -546,17 +692,57 @@ impl LlmFailure {
           | LogError::Decompression { .. }
           | LogError::InvalidBatchIndex { .. }
       ),
+      Self::Store(error) => error.is_retryable(),
+    }
+  }
+
+  /// Short stable code that may cross the Temporal activity boundary.
+  fn stable_code(&self) -> &'static str {
+    match self {
+      Self::UnknownAgent { .. } => "unknown_agent",
+      Self::Storage(error) => match error {
+        LogError::Json { .. }
+        | LogError::Compression { .. }
+        | LogError::Decompression { .. }
+        | LogError::InvalidBatchIndex { .. } => "storage_invalid_payload",
+        _ => "storage_unavailable",
+      },
+      Self::Provider(error) => {
+        if error.is_retryable() {
+          "provider_unavailable"
+        } else {
+          "provider_rejected"
+        }
+      }
+      Self::ContentRejected { .. } => "turn_rejected",
+      Self::DuplicateCallIds => "duplicate_call_id",
+      Self::Heartbeat { .. } => "heartbeat_failed",
+      Self::StoredMessageMissing { .. } => "stored_message_missing",
+      Self::AppendOutcomeMismatch { .. } => "append_outcome_mismatch",
+      Self::StoredOutputMissing { .. } => "stored_output_missing",
+      Self::StoredOutputMismatch { .. } => "stored_output_mismatch",
+      Self::ToolRegistry(_) => "tool_registry_mismatch",
+      Self::Store(error) => {
+        if error.is_retryable() {
+          "tool_history_unavailable"
+        } else {
+          "tool_history_invalid"
+        }
+      }
     }
   }
 
   /// Converts the failure into a Temporal activity error.
+  ///
+  /// Only the stable code crosses the boundary; detailed diagnostics never
+  /// cross into Temporal or traces.
   fn into_activity_error(self) -> ActivityError {
     let retryable = self.is_retryable();
-    let failure = if retryable {
-      ApplicationFailure::new(self)
-    } else {
-      ApplicationFailure::non_retryable(self)
-    };
+    let code = self.stable_code();
+    let failure = ApplicationFailure::builder(code)
+      .type_name(code.to_owned())
+      .non_retryable(!retryable)
+      .build();
 
     ActivityError::application(failure)
   }
@@ -570,16 +756,25 @@ mod tests {
   use rig_core::{
     completion::{
       Usage,
-      message::{AssistantContent, AssistantMessage},
+      message::{AssistantContent, ToolCall, ToolFunction, ToolName},
     },
     test_utils::{MockCompletionModel, MockError, MockStreamEvent},
   };
+  use rstest::rstest;
+  use schemars::JsonSchema;
+  use serde::{Deserialize, Serialize};
 
   use super::*;
   use crate::{
-    AgentBuilder,
+    AgentBuilder, DomainSkillBuilder,
     agent::config::Generation,
-    memory::session::{StoredLogMessage, inmemory::InMemoryLogStorage},
+    memory::session::{
+      LogRecord, StoredLogMessage, inmemory::InMemoryLogStorage,
+    },
+    tools::{
+      ActivityTool, ToolContext, ToolFailure, activity_tool,
+      catalog::ToolCatalog, registry::activity_pending,
+    },
   };
 
   fn runtime(agent_id: &str, model: &MockCompletionModel) -> Arc<AgentRuntime> {
@@ -603,14 +798,151 @@ mod tests {
     activities_with_storage(model, storage)
   }
 
+  fn log_storage(storage: &Arc<InMemoryLogStorage>) -> Arc<dyn LogStorage> {
+    let cloned = Arc::clone(storage);
+    let erased: Arc<dyn LogStorage> = cloned;
+    erased
+  }
+
   fn activities_with_storage(
     model: &MockCompletionModel,
     storage: Arc<dyn LogStorage>,
   ) -> LlmActivities {
+    activities_with_registry(model, storage, ToolRegistry::new())
+  }
+
+  fn activities_with_registry(
+    model: &MockCompletionModel,
+    storage: Arc<dyn LogStorage>,
+    registry: ToolRegistry,
+  ) -> LlmActivities {
     let runtimes =
       HashMap::from([("agent".to_owned(), runtime("agent", model))]);
 
-    LlmActivities::new(storage, Arc::new(runtimes))
+    LlmActivities::new(storage, Arc::new(runtimes), Arc::new(registry))
+  }
+
+  #[derive(Debug, Deserialize, JsonSchema)]
+  struct SearchArgs {
+    #[expect(
+      dead_code,
+      reason = "the schema is built from field names, not values"
+    )]
+    query: String,
+  }
+
+  #[derive(Debug, Serialize)]
+  struct SearchOutput;
+
+  #[derive(Debug, Serialize)]
+  struct SearchError;
+
+  struct SearchTool;
+
+  #[activity_tool(
+    name = "search",
+    version = "1.0.0",
+    description = "Search documents.",
+    max_output = "16B",
+    idempotency = "natural",
+    concurrency = safe
+  )]
+  impl ActivityTool for SearchTool {
+    type Args = SearchArgs;
+    type Output = SearchOutput;
+    type Error = SearchError;
+
+    async fn call(
+      &self,
+      ctx: &ToolContext,
+      _args: SearchArgs,
+    ) -> Result<SearchOutput, ToolFailure<SearchError>> {
+      ctx.heartbeat().await?;
+      Ok(SearchOutput)
+    }
+  }
+
+  struct LookupTool;
+
+  #[activity_tool(
+    name = "lookup",
+    version = "1.0.0",
+    description = "Lookup records.",
+    max_output = "4KiB",
+    idempotency = "natural",
+    concurrency = safe
+  )]
+  impl ActivityTool for LookupTool {
+    type Args = SearchArgs;
+    type Output = SearchOutput;
+    type Error = SearchError;
+
+    async fn call(
+      &self,
+      ctx: &ToolContext,
+      _args: SearchArgs,
+    ) -> Result<SearchOutput, ToolFailure<SearchError>> {
+      ctx.heartbeat().await?;
+      Ok(SearchOutput)
+    }
+  }
+
+  fn registry_with_tools() -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    registry.push_pending(activity_pending(SearchTool));
+    registry.push_pending(activity_pending(LookupTool));
+    registry.finalize().expect("test registry builds");
+    registry
+  }
+
+  fn agent_with_tools(tools: &[&str]) -> crate::Agent {
+    AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("system prompt".to_owned())
+      .tools(tools.iter().map(|tool| (*tool).to_owned()))
+      .build()
+      .expect("agent builds")
+  }
+
+  fn snapshot_for(
+    registry: &ToolRegistry,
+    agent: &crate::Agent,
+  ) -> ToolSnapshot {
+    ToolCatalog::resolve(registry, &[], None, None, agent)
+      .expect("catalog resolves")
+      .into_snapshot()
+  }
+
+  fn input_with(message_id: &str, snapshot: ToolSnapshot) -> LlmTurnInput {
+    LlmTurnInput::new(
+      "agent".to_owned(),
+      "session".to_owned(),
+      "run".to_owned(),
+      0,
+      0,
+      message_id.to_owned(),
+    )
+    .with_tools(snapshot)
+  }
+
+  fn tool_call_message(calls: &[(&str, &str, serde_json::Value)]) -> Message {
+    let content = calls
+      .iter()
+      .map(|(id, name, arguments)| {
+        AssistantContent::ToolCall(ToolCall::from_wire(
+          *id,
+          ToolFunction::new(
+            ToolName::new(*name).expect("test tool name is valid"),
+            arguments.clone(),
+          ),
+        ))
+      })
+      .collect();
+    Message::Assistant(AssistantMessage::new(content))
+  }
+
+  fn final_event() -> MockStreamEvent {
+    MockStreamEvent::final_response_with_default_usage()
   }
 
   struct LookupTrackingStorage {
@@ -625,17 +957,17 @@ mod tests {
       &self,
       agent_id: &str,
       session_id: &str,
-      messages: Vec<LogMessage>,
+      records: Vec<LogRecord>,
     ) -> Result<Vec<AppendOutcome>, LogError> {
-      self.inner.append(agent_id, session_id, messages).await
+      self.inner.append(agent_id, session_id, records).await
     }
 
-    async fn find_active_message(
+    async fn find_active_record(
       &self,
       agent_id: &str,
       session_id: &str,
-      message_id: &str,
-    ) -> Result<Option<LogMessage>, LogError> {
+      record_id: &str,
+    ) -> Result<Option<LogRecord>, LogError> {
       let lookup = self.lookups.fetch_add(1, Ordering::Relaxed);
       if self.miss_first_lookup && lookup == 0 {
         return Ok(None);
@@ -643,16 +975,16 @@ mod tests {
 
       self
         .inner
-        .find_active_message(agent_id, session_id, message_id)
+        .find_active_record(agent_id, session_id, record_id)
         .await
     }
 
-    async fn history(
+    async fn active_records(
       &self,
       agent_id: &str,
       session_id: &str,
-    ) -> Result<Vec<Message>, LogError> {
-      self.inner.history(agent_id, session_id).await
+    ) -> Result<Vec<LogRecord>, LogError> {
+      self.inner.active_records(agent_id, session_id).await
     }
 
     async fn drain_next_batch(
@@ -726,12 +1058,22 @@ mod tests {
     }
   }
 
+  struct FailingHeartbeat;
+
+  #[async_trait]
+  impl Heartbeat for FailingHeartbeat {
+    async fn beat(&self) -> Result<(), String> {
+      Err("SENSITIVE-HEARTBEAT-DETAIL".to_owned())
+    }
+  }
+
   async fn stored(activities: &LlmActivities) -> Vec<Message> {
-    activities
+    let records = activities
       .storage
-      .history("agent", "session")
+      .active_records("agent", "session")
       .await
-      .expect("history reads")
+      .expect("active records read");
+    store::project_history(records, None).expect("history projects")
   }
 
   #[tokio::test]
@@ -758,14 +1100,12 @@ mod tests {
     // Assert
     assert_eq!(sink.text(), "hello world");
     assert_eq!(sink.reasoning(), "thinking");
-    assert_eq!(
-      output
-        .final_message
-        .as_ref()
-        .map(|message| message.text.as_str()),
-      Some("hello world")
-    );
+    assert_eq!(output.message_id.as_deref(), Some(input().message_id()));
     assert_eq!(output.usage.input_tokens, Some(4));
+    let serialized = serde_json::to_value(&output).expect("output serializes");
+    assert!(serialized.get("final_message").is_none());
+    assert!(serialized.get("text").is_none());
+    assert!(serialized.get("reasoning").is_none());
     assert_eq!(lookups.load(Ordering::Relaxed), 1);
     let history = stored(&activities).await;
     assert_eq!(history.len(), 1);
@@ -782,14 +1122,11 @@ mod tests {
     let inner = Arc::new(InMemoryLogStorage::new());
     let winner = LlmTurnOutput {
       message_id: Some(input().message_id().to_owned()),
-      final_message: Some(crate::agent::llm::FinalMessage {
-        text: "persisted winner".to_owned(),
-        reasoning: None,
-      }),
       usage: crate::agent::llm::UsageSummary {
         input_tokens: Some(99),
         ..Default::default()
       },
+      calls: Vec::new(),
     };
     let saved = LogMessage::new_with_id(
       "agent",
@@ -803,7 +1140,7 @@ mod tests {
       serde_json::to_string(&winner).expect("winner output serializes"),
     );
     inner
-      .append("agent", "session", vec![saved])
+      .append("agent", "session", vec![saved.into()])
       .await
       .expect("concurrent attempt already wrote the message");
     let lookups = Arc::new(AtomicUsize::new(0));
@@ -824,6 +1161,49 @@ mod tests {
     assert_eq!(output, winner);
     assert_eq!(lookups.load(Ordering::Relaxed), 2);
     assert_eq!(model.requests().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn old_stored_completion_output_ignores_the_removed_projection() {
+    let model = stream_model([text_turn()]);
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let old_output = serde_json::json!({
+      "message_id": input().message_id(),
+      "final_message": {
+        "text": "persisted answer",
+        "reasoning": "persisted thinking"
+      },
+      "usage": {
+        "input_tokens": 9
+      }
+    });
+    let saved = LogMessage::new_with_id(
+      "agent",
+      "session",
+      Message::Assistant(AssistantMessage::new(vec![AssistantContent::text(
+        "persisted answer",
+      )])),
+      input().message_id(),
+    )
+    .with_completion_output(
+      serde_json::to_string(&old_output).expect("old output serializes"),
+    );
+    storage
+      .append("agent", "session", vec![saved.into()])
+      .await
+      .expect("previous attempt stored the message");
+    let activities = activities(&model, storage);
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .await
+      .expect("the old stored output is still recoverable");
+
+    assert_eq!(output.message_id.as_deref(), Some(input().message_id()));
+    assert_eq!(output.usage.input_tokens, Some(9));
+    assert_eq!(model.requests().len(), 0);
   }
 
   #[tokio::test]
@@ -944,37 +1324,520 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn a_tool_call_turn_fails_and_stores_nothing() {
+  async fn tool_calls_are_validated_and_persisted() {
     // Arrange
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
     let model = stream_model([vec![
       MockStreamEvent::tool_call(
         "call-1",
         "search",
-        serde_json::json!({"q": "rust"}),
+        serde_json::json!({"query": "rust"}),
       ),
-      MockStreamEvent::final_response_with_default_usage(),
+      MockStreamEvent::tool_call(
+        "call-2",
+        "search",
+        serde_json::json!({"query": 7}),
+      ),
+      MockStreamEvent::tool_call("call-3", "missing", serde_json::json!({})),
+      final_event(),
     ]]);
-    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let activities =
+      activities_with_registry(&model, log_storage(&storage), registry);
     let mut sink = MemorySink::new();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
+    let output = activities
+      .call_llm_inner(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        1,
+        &mut sink,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect("tool calls are accepted");
+
+    // Assert
+    assert_eq!(output.calls.len(), 3);
+    let first = output.calls.first().expect("first call summary");
+    let second = output.calls.get(1).expect("second call summary");
+    let third = output.calls.get(2).expect("third call summary");
+    assert_eq!(first.id, "call-1");
+    assert_eq!(first.name, "search");
+    assert!(first.valid);
+    assert!(!second.valid);
+    assert_eq!(third.name, "missing");
+    assert!(!third.valid);
+    let serialized = serde_json::to_string(&output).expect("output serializes");
+    assert!(!serialized.contains("rust"));
+    assert!(!serialized.contains("query"));
+    assert!(!serialized.contains("arguments"));
+    assert!(!serialized.contains("results"));
+    let saved = storage
+      .find_active_record("agent", "session", "01JGFJJZ00AAAAAAAAAAAAAAAA")
+      .await
+      .expect("storage reads")
+      .expect("the assistant message is stored")
+      .into_message()
+      .expect("the record is a message");
+    let Message::Assistant(turn) = saved.message.as_ref() else {
+      panic!("stored message is an assistant turn");
+    };
+    assert_eq!(turn.tool_calls().count(), 3);
+  }
+
+  #[rstest]
+  #[case::schema_violation(vec![
+    MockStreamEvent::tool_call(
+      "call-1",
+      "search",
+      serde_json::json!({"query": 7}),
+    ),
+  ])]
+  #[case::invalid_json(vec![
+    MockStreamEvent::tool_call_name_delta("call-1", "search"),
+    MockStreamEvent::tool_call_arguments_delta("call-1", "{not json"),
+    MockStreamEvent::tool_call_end("call-1"),
+  ])]
+  #[case::unknown_tool(vec![
+    MockStreamEvent::tool_call(
+      "call-1",
+      "missing",
+      serde_json::json!({}),
+    ),
+  ])]
+  #[tokio::test]
+  async fn invalid_tool_calls_are_marked_invalid(
+    #[case] mut events: Vec<MockStreamEvent>,
+  ) {
+    events.push(final_event());
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
+    let model = stream_model([events]);
+    let activities = activities_with_registry(
+      &model,
+      Arc::new(InMemoryLogStorage::new()),
+      registry,
+    );
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        1,
+        &mut sink,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect("the turn is stored for prechecks");
+
+    assert_eq!(output.calls.len(), 1);
+    assert!(!output.calls.first().expect("one call summary").valid);
+  }
+
+  #[test]
+  fn duplicate_call_ids_are_rejected_before_persisting() {
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
+    let message = tool_call_message(&[
+      ("call-1", "search", serde_json::json!({"query": "a"})),
+      ("call-1", "search", serde_json::json!({"query": "b"})),
+    ]);
+
+    let error = summarize_message(&message, &snapshot, &registry)
+      .expect_err("duplicate identifiers are ambiguous");
+
+    assert!(matches!(error, LlmFailure::DuplicateCallIds));
+  }
+
+  #[tokio::test]
+  async fn duplicate_call_ids_fail_the_turn_before_storage() {
+    let call = || {
+      AssistantContent::ToolCall(ToolCall::from_wire(
+        "call-1",
+        ToolFunction::new(
+          ToolName::new("search").expect("test tool name is valid"),
+          serde_json::json!({"query": "a"}),
+        ),
+      ))
+    };
+    let response = rig_core::completion::CompletionResponse::new(
+      vec![call(), call()],
+      Usage::default(),
+      rig_core::completion::message::Origin::new("mock", "mock", ""),
+      serde_json::json!({}),
+    );
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
+    let model = stream_model([text_turn()]);
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let activities =
+      activities_with_registry(&model, log_storage(&storage), registry);
+
+    let error = activities
+      .finish_turn(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        1,
+        std::time::Instant::now(),
+        &response,
+      )
+      .await
+      .expect_err("duplicate calls are rejected");
+
+    assert!(matches!(error, LlmFailure::DuplicateCallIds));
+    assert!(
+      storage
+        .active_records("agent", "session")
+        .await
+        .expect("storage reads")
+        .is_empty()
+    );
+  }
+
+  struct FailingActiveRecordsStorage;
+
+  #[async_trait]
+  impl LogStorage for FailingActiveRecordsStorage {
+    async fn append(
+      &self,
+      _agent_id: &str,
+      _session_id: &str,
+      _records: Vec<LogRecord>,
+    ) -> Result<Vec<AppendOutcome>, LogError> {
+      Ok(Vec::new())
+    }
+
+    async fn find_active_record(
+      &self,
+      _agent_id: &str,
+      _session_id: &str,
+      _record_id: &str,
+    ) -> Result<Option<LogRecord>, LogError> {
+      Ok(None)
+    }
+
+    async fn active_records(
+      &self,
+      _agent_id: &str,
+      _session_id: &str,
+    ) -> Result<Vec<LogRecord>, LogError> {
+      Err(LogError::Storage {
+        source: Box::new(std::io::Error::other("SENSITIVE-STORAGE-DETAIL")),
+      })
+    }
+
+    async fn drain_next_batch(
+      &self,
+      _agent_id: &str,
+      _session_id: &str,
+      _batch_index: usize,
+    ) -> Result<Option<(usize, Vec<StoredLogMessage>)>, LogError> {
+      Ok(None)
+    }
+
+    async fn delete_session(
+      &self,
+      _agent_id: &str,
+      _session_id: &str,
+    ) -> Result<(), LogError> {
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn storage_failure_crosses_as_a_stable_code_only() {
+    let model = stream_model([text_turn()]);
+    let storage: Arc<dyn LogStorage> = Arc::new(FailingActiveRecordsStorage);
+    let activities = activities_with_storage(&model, storage);
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
     let failure = activities
       .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
       .await
-      .expect_err("a tool call is never a valid turn");
-
-    // Assert: non-retryable, and the history stays empty so no future turn
-    // replays an assistant message that requests tools.
-    assert!(!failure.is_retryable());
+      .expect_err("storage fails");
     let error = failure.into_activity_error();
+
+    let rendered = format!("{error:?}");
+    assert!(!rendered.contains("SENSITIVE-STORAGE-DETAIL"));
     match error {
       ActivityError::Application(failure) => {
-        assert!(failure.is_non_retryable());
+        assert!(!failure.is_non_retryable());
+        assert_eq!(failure.type_name(), Some("storage_unavailable"));
+        assert_eq!(failure.to_string(), "storage_unavailable");
       }
       other => panic!("unexpected activity error: {other:?}"),
     }
-    assert_eq!(stored(&activities).await.len(), 0);
+  }
+
+  #[tokio::test]
+  async fn retry_recalculates_call_validity_without_calling_the_model() {
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let wrong_metadata = serde_json::json!({
+      "message_id": "01JGFJJZ00AAAAAAAAAAAAAAAA",
+      "usage": {"input_tokens": 5},
+      "calls": [{"id": "call-1", "name": "search", "valid": false}]
+    });
+    let saved = LogMessage::new_with_id(
+      "agent",
+      "session",
+      tool_call_message(&[(
+        "call-1",
+        "search",
+        serde_json::json!({"query": "rust"}),
+      )]),
+      "01JGFJJZ00AAAAAAAAAAAAAAAA",
+    )
+    .with_completion_output(
+      serde_json::to_string(&wrong_metadata).expect("metadata serializes"),
+    );
+    storage
+      .append("agent", "session", vec![saved.into()])
+      .await
+      .expect("stored message is saved");
+    let model = stream_model([text_turn()]);
+    let activities =
+      activities_with_registry(&model, log_storage(&storage), registry);
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        2,
+        &mut sink,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect("retry recovers the stored message");
+
+    assert_eq!(output.calls.len(), 1);
+    assert!(output.calls.first().expect("one call summary").valid);
+    assert_eq!(output.usage.input_tokens, Some(5));
+    assert_eq!(model.requests().len(), 0);
+  }
+
+  #[tokio::test]
+  async fn request_announces_every_catalog_tool_with_skill_hints() {
+    let registry = registry_with_tools();
+    let skill = DomainSkillBuilder::default()
+      .id("orders".to_owned())
+      .title("Orders".to_owned())
+      .description("Orders".to_owned())
+      .instructions("Orders.".to_owned())
+      .version("1.0.0".to_owned())
+      .tools(["lookup"])
+      .build()
+      .expect("skill builds");
+    let agent = AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("system prompt".to_owned())
+      .tools(["search"])
+      .domain_skills(vec![skill])
+      .build()
+      .expect("agent builds");
+    let snapshot = snapshot_for(&registry, &agent);
+    assert!(snapshot.tool("search").expect("search").is_enabled());
+    assert!(!snapshot.tool("lookup").expect("lookup").is_enabled());
+    let model = stream_model([text_turn()]);
+    let activities = activities_with_registry(
+      &model,
+      Arc::new(InMemoryLogStorage::new()),
+      registry,
+    );
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    activities
+      .call_llm_inner(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        1,
+        &mut sink,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect("the turn succeeds");
+
+    let requests = model.requests();
+    let tools = &requests.first().expect("one request was recorded").tools;
+    assert_eq!(tools.len(), 2);
+    let first = tools.first().expect("first announced tool");
+    let second = tools.get(1).expect("second announced tool");
+    assert_eq!(first.name.as_str(), "lookup");
+    assert_eq!(
+      first.description,
+      "Lookup records.\n\nRequired skills: orders"
+    );
+    assert_eq!(second.name.as_str(), "search");
+    assert_eq!(second.description, "Search documents.");
+  }
+
+  #[tokio::test]
+  async fn next_turn_receives_ordered_truncated_tool_results() {
+    let first_message_id = "01J000000000000000000001";
+    let second_message_id = "01J000000000000000000002";
+    let registry = registry_with_tools();
+    let snapshot =
+      snapshot_for(&registry, &agent_with_tools(&["search", "lookup"]));
+    let storage = Arc::new(InMemoryLogStorage::new());
+    storage
+      .append(
+        "agent",
+        "session",
+        vec![
+          LogMessage::new_with_id(
+            "agent",
+            "session",
+            tool_call_message(&[
+              ("call-a", "search", serde_json::json!({"query": "a"})),
+              ("call-b", "lookup", serde_json::json!({"query": "b"})),
+            ]),
+            first_message_id,
+          )
+          .into(),
+        ],
+      )
+      .await
+      .expect("assistant message stored");
+    storage
+      .append(
+        "agent",
+        "session",
+        vec![
+          store::start_record("agent", "session", first_message_id, "call-a")
+            .expect("start record builds"),
+          store::ToolCallResult::new(
+            first_message_id,
+            "call-b",
+            store::ToolResultStatus::Success,
+            "lookup-result",
+          )
+          .into_record("agent", "session")
+          .expect("result record builds"),
+          store::ToolCallResult::new(
+            first_message_id,
+            "call-a",
+            store::ToolResultStatus::Success,
+            "0123456789abcdefghij",
+          )
+          .into_record("agent", "session")
+          .expect("result record builds"),
+        ],
+      )
+      .await
+      .expect("results stored");
+    let model = stream_model([text_turn()]);
+    let activities =
+      activities_with_registry(&model, log_storage(&storage), registry);
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    activities
+      .call_llm_inner(
+        &input_with(second_message_id, snapshot),
+        1,
+        &mut sink,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect("second turn succeeds");
+
+    let requests = model.requests();
+    let request = requests.first().expect("one request was recorded");
+    assert_eq!(request.chat_history.len(), 3);
+    let results: Vec<_> = request
+      .chat_history
+      .get(2)
+      .expect("tool results follow the assistant")
+      .results()
+      .collect();
+    assert_eq!(results.len(), 2);
+    let first = results.first().expect("first tool result");
+    let second = results.get(1).expect("second tool result");
+    assert_eq!(first.call.to_string(), "call-a");
+    assert_eq!(second.call.to_string(), "call-b");
+    let first_text = first
+      .content
+      .first()
+      .and_then(|content| content.as_text())
+      .expect("text result");
+    assert!(first_text.len() <= 16);
+    assert!(first_text.contains("truncated"));
+    assert_eq!(
+      second.content.first().and_then(|content| content.as_text()),
+      Some("lookup-result")
+    );
+  }
+
+  #[tokio::test]
+  async fn failure_crosses_the_boundary_as_a_stable_code_only() {
+    let model = stream_model([vec![MockStreamEvent::Error(
+      MockError::request("SENSITIVE-PROVIDER-DETAIL"),
+    )]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let mut sink = MemorySink::new();
+    let heartbeat = CountingHeartbeat::default();
+
+    let failure = activities
+      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .await
+      .expect_err("the provider fails");
+    let error = failure.into_activity_error();
+
+    let rendered = format!("{error:?}");
+    assert!(!rendered.contains("SENSITIVE-PROVIDER-DETAIL"));
+    match error {
+      ActivityError::Application(failure) => {
+        assert!(failure.is_non_retryable());
+        assert_eq!(failure.type_name(), Some("provider_rejected"));
+        assert_eq!(failure.to_string(), "provider_rejected");
+      }
+      other => panic!("unexpected activity error: {other:?}"),
+    }
+  }
+
+  #[tokio::test]
+  async fn heartbeat_failure_crosses_as_a_stable_code_without_raw_trace() {
+    let (_guard, collector) = crate::agent::test_support::capture();
+    let model = stream_model([text_turn()]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let mut sink = MemorySink::new();
+
+    let failure = activities
+      .call_llm_inner(&input(), 1, &mut sink, &FailingHeartbeat, Duration::ZERO)
+      .await
+      .expect_err("the heartbeat fails");
+    trace_failure(&input(), 1, &failure);
+    let error = failure.into_activity_error();
+
+    let rendered = format!("{error:?}");
+    assert!(!rendered.contains("SENSITIVE-HEARTBEAT-DETAIL"));
+    match error {
+      ActivityError::Application(failure) => {
+        assert!(!failure.is_non_retryable());
+        assert_eq!(failure.type_name(), Some("heartbeat_failed"));
+        assert_eq!(failure.to_string(), "heartbeat_failed");
+      }
+      other => panic!("unexpected activity error: {other:?}"),
+    }
+    let traced = collector
+      .events()
+      .into_iter()
+      .find(|event| event.message == "completion turn failed")
+      .expect("the failure is traced");
+    assert_eq!(traced.field("code"), Some("heartbeat_failed"));
+    assert!(traced.field("error").is_none());
+    assert!(!collector.contains_text("SENSITIVE-HEARTBEAT-DETAIL"));
   }
 
   #[tokio::test]
@@ -986,11 +1849,9 @@ mod tests {
       .append(
         "agent",
         "session",
-        vec![LogMessage::new(
-          "agent",
-          "session",
-          Message::user("question"),
-        )],
+        vec![
+          LogMessage::new("agent", "session", Message::user("question")).into(),
+        ],
       )
       .await
       .expect("the session stores the question");
@@ -1058,13 +1919,18 @@ mod tests {
       &stored.1.first().expect("one stored message").payload,
     )
     .expect("stored completion decodes");
-    let recovered_output: LlmTurnOutput = serde_json::from_str(
-      stored_log
-        .completion_output()
-        .expect("completion output is persisted"),
-    )
-    .expect("completion output decodes");
+    let completion_output = stored_log
+      .completion_output()
+      .expect("completion output is persisted");
+    let recovered_output: LlmTurnOutput =
+      serde_json::from_str(completion_output)
+        .expect("completion output decodes");
     assert_eq!(recovered_output, first_output);
+    let saved_json: serde_json::Value = serde_json::from_str(completion_output)
+      .expect("completion output is JSON");
+    assert!(saved_json.get("final_message").is_none());
+    assert!(saved_json.get("text").is_none());
+    assert!(saved_json.get("reasoning").is_none());
   }
 
   #[tokio::test]
@@ -1076,14 +1942,17 @@ mod tests {
       .append(
         "agent",
         "session",
-        vec![LogMessage::new_with_id(
-          "agent",
-          "session",
-          Message::Assistant(AssistantMessage::new(vec![
-            AssistantContent::text("previous answer"),
-          ])),
-          input().message_id(),
-        )],
+        vec![
+          LogMessage::new_with_id(
+            "agent",
+            "session",
+            Message::Assistant(AssistantMessage::new(vec![
+              AssistantContent::text("previous answer"),
+            ])),
+            input().message_id(),
+          )
+          .into(),
+        ],
       )
       .await
       .expect("pre-existing message is stored");
@@ -1116,11 +1985,14 @@ mod tests {
       .append(
         "agent",
         "session",
-        vec![LogMessage::new(
-          "agent",
-          "session",
-          Message::user("SENSITIVE-PROMPT"),
-        )],
+        vec![
+          LogMessage::new(
+            "agent",
+            "session",
+            Message::user("SENSITIVE-PROMPT"),
+          )
+          .into(),
+        ],
       )
       .await
       .expect("the session stores the prompt");

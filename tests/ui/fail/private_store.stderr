@@ -1,0 +1,11 @@
+error[E0603]: module `store` is private
+ --> tests/ui/fail/private_store.rs:1:25
+  |
+1 | use carisa_core::tools::store::ToolCallResult;
+  |                         ^^^^^ private module
+  |
+note: the module `store` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod store;
+  | ^^^^^^^^^^^^^^^^^^^^

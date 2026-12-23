@@ -311,8 +311,8 @@ pub struct WorkflowConfig {
   execution_timeout_ms: Option<u64>,
   /// Maximum number of completion calls in one workflow run.
   ///
-  /// Reserved for the conversation and signal phase: without tools a workflow
-  /// consumes exactly one turn, so this limit is not reached today.
+  /// The counter covers completion turns across tool batches and is not reset
+  /// when tools execute.
   #[builder(default = "DEFAULT_MAX_TURNS")]
   #[serde(alias = "max_iterations")]
   max_turns: u32,
@@ -351,9 +351,8 @@ impl WorkflowConfig {
 
   /// Returns the maximum number of completion calls per workflow run.
   ///
-  /// An agent can override it through [`Agent::max_turns`]. The value is
-  /// reserved for the conversation and signal phase: a workflow today consumes
-  /// exactly one turn, so it is not reached without tools.
+  /// An agent can override it through [`Agent::max_turns`]. The counter covers
+  /// completion turns across tool batches and is not reset by tools.
   ///
   /// [`Agent::max_turns`]: crate::agent::Agent::max_turns
   pub const fn max_turns(&self) -> u32 {

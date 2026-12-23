@@ -19,8 +19,11 @@
 use std::sync::Arc;
 
 use rig_core::{
-  completion::Message, driver::DynModel, error::ProviderError,
-  operation::Completion, streaming::Streamed,
+  completion::{Message, ToolDefinition},
+  driver::DynModel,
+  error::ProviderError,
+  operation::Completion,
+  streaming::Streamed,
 };
 
 use crate::{
@@ -78,9 +81,14 @@ impl AgentRuntime {
   pub(crate) fn stream_llm(
     &self,
     history: Vec<Message>,
+    tools: Vec<ToolDefinition>,
   ) -> Result<Streamed<Completion>, ProviderError> {
-    let request =
-      request_with_history(&self.generation, self.preamble.as_ref(), history);
+    let request = request_with_history(
+      &self.generation,
+      self.preamble.as_ref(),
+      history,
+      tools,
+    );
     request.validate_message_content()?;
 
     self.model.stream(request)
@@ -247,7 +255,7 @@ mod tests {
       AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
 
     runtime
-      .stream_llm(vec![Message::user("hello")])
+      .stream_llm(vec![Message::user("hello")], Vec::new())
       .expect("the stream opens");
 
     let requests = model.requests();
@@ -271,10 +279,13 @@ mod tests {
       AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
 
     runtime
-      .stream_llm(vec![Message::user("first")])
+      .stream_llm(vec![Message::user("first")], Vec::new())
       .expect("the first stream opens");
     runtime
-      .stream_llm(vec![Message::user("first"), Message::user("second")])
+      .stream_llm(
+        vec![Message::user("first"), Message::user("second")],
+        Vec::new(),
+      )
       .expect("the second stream opens");
 
     let requests = model.requests();
@@ -304,7 +315,9 @@ mod tests {
     let runtime =
       AgentRuntime::new(&agent, model.clone().erase(), Generation::default());
 
-    runtime.stream_llm(Vec::new()).expect("the stream opens");
+    runtime
+      .stream_llm(Vec::new(), Vec::new())
+      .expect("the stream opens");
 
     let requests = model.requests();
     let request = requests.first().expect("one request was recorded");

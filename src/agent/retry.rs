@@ -21,8 +21,8 @@
 //! Retries are deterministic: exponential backoff starting at the configured
 //! `backoff_ms`, doubling per retry and capped at [`MAX_BACKOFF_MS`], with no
 //! jitter. A `Retry-After` header in seconds is honored when it does not
-//! exceed the cap. Each retry logs one `warn!` with the attempt, the reason,
-//! and the wait, never the body.
+//! exceed the cap. Each retry logs one `warn!` with the attempt, the coarse
+//! outcome (transport or HTTP status), and the wait, never the body.
 //!
 //! # Composition with Temporal
 //!
@@ -197,7 +197,7 @@ fn retry_delay(
 
 /// Logs one retry without leaking the response body.
 fn trace_retry(error: &Error, attempt: u32, delay: Duration) {
-  let reason = error.non_success_status().map_or_else(
+  let state = error.non_success_status().map_or_else(
     || "transport".to_owned(),
     |status| format!("status {status}"),
   );
@@ -205,7 +205,7 @@ fn trace_retry(error: &Error, attempt: u32, delay: Duration) {
 
   tracing::warn!(
     attempt,
-    reason = %reason,
+    state = %state,
     delay_ms,
     "retrying HTTP request"
   );

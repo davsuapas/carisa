@@ -1,0 +1,13 @@
+error[E0603]: module `workflow` is private
+ --> tests/ui/fail/private_agent_workflow.rs:1:25
+  |
+1 | use carisa_core::agent::workflow::AgentLoop;
+  |                         ^^^^^^^^  --------- struct `AgentLoop` is not publicly re-exported
+  |                         |
+  |                         private module
+  |
+note: the module `workflow` is defined here
+ --> src/agent.rs
+  |
+  | mod workflow;
+  | ^^^^^^^^^^^^

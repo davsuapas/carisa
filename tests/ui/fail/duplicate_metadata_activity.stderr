@@ -1,0 +1,5 @@
+error: duplicate tool metadata `name`
+  --> tests/ui/fail/duplicate_metadata_activity.rs:14:3
+   |
+14 |   name = "search",
+   |   ^^^^

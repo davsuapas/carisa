@@ -9,7 +9,17 @@
 //!   parsed from markdown.
 //!
 //! The registry that coordinates them keeps a single index of both kinds and
-//! exposes the prompt data needed during orchestration.
+//! exposes the prompt data needed during orchestration. Both skill kinds may
+//! declare tool names with `.tools([...])`; those names are deduplicated and
+//! validated when the skill is built.
+//!
+//! A tool declared on the platform or directly on an agent is always enabled
+//! and carries no skill hints. A tool declared only by skills is enabled when
+//! at least one declaring skill is loaded at the start of the turn: initially
+//! that means a platform skill with `always_load` set, while other platform
+//! skills and domain skills stay unloaded until skill loading exists. The
+//! tool's description lists every declaring skill as a hint. See
+//! [`crate::tools`] for the complete authoring and configuration guide.
 //!
 //! # Example (domain skill via markdown)
 //!

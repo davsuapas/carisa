@@ -115,7 +115,7 @@ impl PreambleActivities {
 
     let res = self
       .storage
-      .append(&input.agent_id, &input.session_id, vec![log])
+      .append(&input.agent_id, &input.session_id, vec![log.into()])
       .await?;
 
     match res.into_iter().next() {
@@ -178,8 +178,8 @@ impl PreambleActivities {
         }
         Err(error) => {
           tracing::error!(
-            error = %error,
-            retryable = !matches!(error, PreambleFailure::UnknownAgent { .. }),
+            code = error.stable_code(),
+            retryable = error.is_retryable(),
             "failed to store the session preamble"
           );
           Err(error.into_activity_error())
@@ -209,18 +209,35 @@ enum PreambleFailure {
 }
 
 impl PreambleFailure {
+  /// Whether a retry can plausibly resolve the failure.
+  ///
+  /// Storage failures and a missing append outcome are retryable because the
+  /// append is idempotent. An unknown agent is a deployment mismatch and must
+  /// not consume retries.
+  const fn is_retryable(&self) -> bool {
+    matches!(self, Self::Storage(_) | Self::MissingMessageId)
+  }
+
+  /// Short stable code that may cross the Temporal boundary.
+  const fn stable_code(&self) -> &'static str {
+    match self {
+      Self::UnknownAgent { .. } => "unknown_agent",
+      Self::Storage(_) => "storage_unavailable",
+      Self::MissingMessageId => "missing_message_id",
+    }
+  }
+
   /// Converts the failure into a Temporal activity error.
   ///
-  /// Storage failures are retryable: the append is idempotent, so a transient
-  /// backend inconsistency can be resolved by a retry. An unknown agent is a
-  /// deployment mismatch and must not consume retries.
+  /// Only the stable code crosses the boundary; the detailed error stays
+  /// local and is never serialized into the History or traces.
   fn into_activity_error(self) -> ActivityError {
-    let retryable = matches!(&self, Self::Storage(_) | Self::MissingMessageId);
-    let failure = if retryable {
-      ApplicationFailure::new(self)
-    } else {
-      ApplicationFailure::non_retryable(self)
-    };
+    let retryable = self.is_retryable();
+    let code = self.stable_code();
+    let failure = ApplicationFailure::builder(code)
+      .type_name(code.to_owned())
+      .non_retryable(!retryable)
+      .build();
 
     ActivityError::application(failure)
   }
@@ -238,7 +255,7 @@ mod tests {
   use crate::{
     AgentBuilder,
     memory::session::{
-      Etiqueta, StoredLogMessage, inmemory::InMemoryLogStorage,
+      Etiqueta, LogRecord, StoredLogMessage, inmemory::InMemoryLogStorage,
     },
   };
 
@@ -341,6 +358,7 @@ mod tests {
   #[tokio::test]
   async fn storage_failure_is_retryable_and_logged() {
     // Arrange
+    let (_guard, collector) = crate::agent::test_support::capture();
     let activities = activities(Arc::new(FailingStorage), &["agent-a"]);
 
     // Act
@@ -350,12 +368,23 @@ mod tests {
       .expect_err("the storage fails");
 
     // Assert
+    let rendered = format!("{error:?}");
+    assert!(!rendered.contains("SENSITIVE-STORAGE-DETAIL"));
+    assert!(!collector.contains_text("SENSITIVE-STORAGE-DETAIL"));
     match error {
       ActivityError::Application(failure) => {
         assert!(!failure.is_non_retryable());
+        assert_eq!(failure.type_name(), Some("storage_unavailable"));
+        assert_eq!(failure.to_string(), "storage_unavailable");
       }
       other => panic!("unexpected activity error: {other:?}"),
     }
+    let logged = collector
+      .events()
+      .into_iter()
+      .find(|event| event.message == "failed to store the session preamble")
+      .expect("the failure is logged");
+    assert_eq!(logged.field("code"), Some("storage_unavailable"));
   }
 
   #[tokio::test]
@@ -374,6 +403,8 @@ mod tests {
     match error {
       ActivityError::Application(failure) => {
         assert!(failure.is_non_retryable());
+        assert_eq!(failure.type_name(), Some("unknown_agent"));
+        assert_eq!(failure.to_string(), "unknown_agent");
       }
       other => panic!("unexpected activity error: {other:?}"),
     }
@@ -394,11 +425,8 @@ mod tests {
     match error {
       ActivityError::Application(failure) => {
         assert!(!failure.is_non_retryable());
-        let cause = failure
-          .source_error()
-          .downcast_ref::<PreambleFailure>()
-          .expect("the failure is the preamble failure");
-        assert!(matches!(cause, PreambleFailure::MissingMessageId));
+        assert_eq!(failure.type_name(), Some("missing_message_id"));
+        assert_eq!(failure.to_string(), "missing_message_id");
       }
       other => panic!("unexpected activity error: {other:?}"),
     }
@@ -414,25 +442,25 @@ mod tests {
       &self,
       _agent_id: &str,
       _session_id: &str,
-      _messages: Vec<LogMessage>,
+      _records: Vec<LogRecord>,
     ) -> Result<Vec<AppendOutcome>, LogError> {
       Ok(Vec::new())
     }
 
-    async fn find_active_message(
+    async fn find_active_record(
       &self,
       _agent_id: &str,
       _session_id: &str,
-      _message_id: &str,
-    ) -> Result<Option<LogMessage>, LogError> {
+      _record_id: &str,
+    ) -> Result<Option<LogRecord>, LogError> {
       Ok(None)
     }
 
-    async fn history(
+    async fn active_records(
       &self,
       _agent_id: &str,
       _session_id: &str,
-    ) -> Result<Vec<Message>, LogError> {
+    ) -> Result<Vec<LogRecord>, LogError> {
       Ok(Vec::new())
     }
 
@@ -463,27 +491,27 @@ mod tests {
       &self,
       _agent_id: &str,
       _session_id: &str,
-      _messages: Vec<LogMessage>,
+      _records: Vec<LogRecord>,
     ) -> Result<Vec<AppendOutcome>, LogError> {
       Err(LogError::Storage {
-        source: Box::new(std::io::Error::other("down")),
+        source: Box::new(std::io::Error::other("SENSITIVE-STORAGE-DETAIL")),
       })
     }
 
-    async fn find_active_message(
+    async fn find_active_record(
       &self,
       _agent_id: &str,
       _session_id: &str,
-      _message_id: &str,
-    ) -> Result<Option<LogMessage>, LogError> {
+      _record_id: &str,
+    ) -> Result<Option<LogRecord>, LogError> {
       Ok(None)
     }
 
-    async fn history(
+    async fn active_records(
       &self,
       _agent_id: &str,
       _session_id: &str,
-    ) -> Result<Vec<Message>, LogError> {
+    ) -> Result<Vec<LogRecord>, LogError> {
       Ok(Vec::new())
     }
 

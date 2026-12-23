@@ -1,0 +1,5 @@
+error: `timeout` is not allowed on workflow tools
+  --> tests/ui/fail/forbidden_workflow_timeout.rs:20:3
+   |
+20 |   timeout = "5s"
+   |   ^^^^^^^

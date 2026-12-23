@@ -1,0 +1,13 @@
+error[E0603]: module `llm` is private
+ --> tests/ui/fail/private_agent_llm.rs:1:25
+  |
+1 | use carisa_core::agent::llm::LlmTurnInput;
+  |                         ^^^  ------------ struct `LlmTurnInput` is not publicly re-exported
+  |                         |
+  |                         private module
+  |
+note: the module `llm` is defined here
+ --> src/agent.rs
+  |
+  | mod llm;
+  | ^^^^^^^

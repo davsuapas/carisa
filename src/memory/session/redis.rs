@@ -1,17 +1,20 @@
-//! Redis implementation of active message and metadata storage.
+//! Redis implementation of active session-journal and metadata storage.
 //!
 //! # Design overview
 //!
-//! Session history is stored in **per-session partitions**. Each partition is
-//! a Redis hash whose fields are message ids (ULIDs) and whose values are
-//! zstd-compressed JSON payloads. Each payload is a [`LogMessage`] holding one
-//! rig [`Message`] verbatim, provider items included, so a history read back
-//! can be sent to the same model unchanged. The hash acts as both index and
-//! data, so a read needs no separate index lookup.
+//! Session records are stored in **per-session partitions**. Each partition
+//! is a Redis hash whose fields are record ids and whose values are
+//! zstd-compressed JSON payloads. Message records preserve their legacy
+//! `LogMessage` representation, including provider items; internal records
+//! share the same journal without being interpreted as provider messages.
+//! The hash acts as both index and data, so a read needs no separate index
+//! lookup.
 //!
 //! A condensation message closes the current partition and opens a new one
-//! whose first entry is that condensation. This keeps the active context
-//! small: `history` only ever reads the current partition.
+//! whose first entry is that condensation. This keeps the active journal
+//! small: `active_records` only ever reads the current partition. The caller
+//! projects records into model messages, keeping tool-result policy outside
+//! the storage backend.
 //!
 //! # Usage
 //!
@@ -34,34 +37,34 @@
 //!
 //! # Write path (`append`)
 //!
-//! `append` reads the partition pointer (defaulting to `1`) and writes every
-//! conversation message with `HSETNX` into the active partition, inside one
-//! atomic pipeline. Existing message ids are left unchanged. A preamble is
-//! written only if its id is absent from partition `0`. A condensation advances
-//! the pointer and writes its message only if the message id is absent from the
-//! newly opened partition. Missing or legacy pointers below `1` are normalized
-//! to `1` in the same pipeline. The pipeline returns each insert result so
-//! callers can distinguish new writes from duplicates without another read.
+//! `append` reads the partition pointer (defaulting to `1`) and writes
+//! conversation and internal records with `HSETNX` into the active partition,
+//! inside one atomic pipeline. Existing record ids are left unchanged. A
+//! preamble is written only if its id is absent from partition `0`. A
+//! condensation advances the pointer and writes its message only if the
+//! message id is absent from the newly opened partition. Missing or legacy
+//! pointers below `1` are normalized to `1` in the same pipeline. The pipeline
+//! returns each insert result so callers can distinguish new writes from
+//! duplicates without another read.
 //!
-//! `append` is expected to receive few messages per call, so messages are
-//! compressed one by one.
-//! `find_active_message` uses the partition pointer and `HGET` to recover one
-//! stored completion and its activity result without scanning older
-//! partitions.
+//! `append` is expected to receive few records per call, so records are
+//! compressed one by one. `find_active_record` uses the partition pointer and
+//! `HGET` to recover one journal record without scanning older partitions.
 //!
-//! # Read path (`history`)
+//! # Read path (`active_records`)
 //!
-//! `history` resolves the active conversation partition with `GET`, never
-//! reading partition `0`, and then reads it with a single `HGETALL`. Since
-//! `HGETALL` does not guarantee field order, decoded messages are sorted by
-//! their ULID id, whose lexicographic order matches creation order.
+//! `active_records` resolves the active conversation partition with `GET`,
+//! never reading partition `0`, and then reads it with a single `HGETALL`.
+//! Since `HGETALL` does not guarantee field order, decoded records are sorted
+//! by id. ULID message ids retain chronological order; internal records are
+//! located by their deterministic ids.
 //!
 //! # Compression and the blocking pool
 //!
 //! Payloads are compressed with zstd (default level `3`). Compression and
 //! decompression are CPU-bound, so work above `compress_blocking_threshold` is
 //! moved to the blocking pool with `tokio::task::spawn_blocking`. The
-//! threshold is applied per message when compressing and to the whole batch
+//! threshold is applied per record when compressing and to the whole batch
 //! when decompressing a partition.
 //!
 //! # Testability
@@ -70,14 +73,13 @@
 //! `redis_test::MockRedisConnection`; production uses
 //! `redis::aio::ConnectionManager`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use redis::{AsyncCommands, Client, aio::ConnectionManager};
-use rig_core::completion::Message;
 
 use crate::session::{
-  AppendOutcome, Etiqueta, LogError, LogMessage, SessionMeta, StoredLogMessage,
+  AppendOutcome, LogError, LogRecord, SessionMeta, StoredLogMessage,
   storage::{LogStorage, SessionMetaStore},
 };
 
@@ -199,11 +201,11 @@ where
   /// `append` is expected to receive few messages per call, so compression
   /// stays per message: large payloads are offloaded to the blocking pool
   /// individually, small ones run inline.
-  async fn encode_message_sized(
+  async fn encode_record_sized(
     &self,
-    message: &LogMessage,
+    record: &LogRecord,
   ) -> Result<Vec<u8>, LogError> {
-    let json = serde_json::to_vec(message)?;
+    let json = serde_json::to_vec(record)?;
     let level = self.zstd_level;
 
     if json.len() < self.compress_blocking_threshold {
@@ -213,6 +215,20 @@ where
     tokio::task::spawn_blocking(move || compress(&json, level))
       .await
       .map_err(LogError::Task)?
+  }
+
+  /// Decodes one compressed payload into a journal record.
+  async fn decode_record_sized(
+    &self,
+    payload: Vec<u8>,
+  ) -> Result<LogRecord, LogError> {
+    if payload.len() < self.compress_blocking_threshold {
+      decompress(&payload)
+    } else {
+      tokio::task::spawn_blocking(move || decompress(&payload))
+        .await
+        .map_err(LogError::Task)?
+    }
   }
 }
 
@@ -274,18 +290,18 @@ where
     &self,
     agent_id: &str,
     session_id: &str,
-    messages: Vec<LogMessage>,
+    records: Vec<LogRecord>,
   ) -> Result<Vec<AppendOutcome>, LogError> {
-    if messages.is_empty() {
+    if records.is_empty() {
       return Ok(Vec::new());
     }
 
-    let mut encoded: Vec<(String, Vec<u8>, Etiqueta)> =
-      Vec::with_capacity(messages.len());
-    for message in messages {
-      let payload = self.encode_message_sized(&message).await?;
-      let etiqueta = message.etiqueta;
-      encoded.push((message.id, payload, etiqueta));
+    let mut encoded: Vec<(String, Vec<u8>, RecordPlacement)> =
+      Vec::with_capacity(records.len());
+    for record in records {
+      let payload = self.encode_record_sized(&record).await?;
+      let placement = record_placement(&record);
+      encoded.push((record.id().to_owned(), payload, placement));
     }
 
     let mut connection = self.connection.clone();
@@ -308,12 +324,12 @@ where
     if needs_pointer_init {
       pipeline.set(&pointer_key, partition).ignore();
     }
-    for (id, payload, etiqueta) in &encoded {
-      match etiqueta {
-        Etiqueta::Preamble => {
+    for (id, payload, placement) in &encoded {
+      match placement {
+        RecordPlacement::Preamble => {
           pipeline.hset_nx(&initial_partition_key, id, payload);
         }
-        Etiqueta::Condensation => {
+        RecordPlacement::Condensation => {
           partition = partition.saturating_add(1);
           let part_key = partition_key(agent_id, session_id, partition);
           pipeline
@@ -325,7 +341,7 @@ where
             .arg(id)
             .arg(payload);
         }
-        Etiqueta::None => {
+        RecordPlacement::Active => {
           let part_key = partition_key(agent_id, session_id, partition);
           pipeline.hset_nx(&part_key, id, payload);
         }
@@ -352,12 +368,12 @@ where
       .collect()
   }
 
-  async fn find_active_message(
+  async fn find_active_record(
     &self,
     agent_id: &str,
     session_id: &str,
-    message_id: &str,
-  ) -> Result<Option<LogMessage>, LogError> {
+    record_id: &str,
+  ) -> Result<Option<LogRecord>, LogError> {
     let mut connection = self.connection.clone();
     let pointer_key = current_partition_key(agent_id, session_id);
     let current: Option<i64> = redis::cmd("GET")
@@ -370,28 +386,21 @@ where
     let part_key = partition_key(agent_id, session_id, partition);
     let payload: Option<Vec<u8>> = redis::cmd("HGET")
       .arg(&part_key)
-      .arg(message_id)
+      .arg(record_id)
       .query_async(&mut connection)
       .await?;
     let Some(payload) = payload else {
       return Ok(None);
     };
 
-    let message = if payload.len() < self.compress_blocking_threshold {
-      decompress(&payload)?
-    } else {
-      tokio::task::spawn_blocking(move || decompress(&payload))
-        .await
-        .map_err(LogError::Task)??
-    };
-    Ok(Some(message))
+    Ok(Some(self.decode_record_sized(payload).await?))
   }
 
-  async fn history(
+  async fn active_records(
     &self,
     agent_id: &str,
     session_id: &str,
-  ) -> Result<Vec<Message>, LogError> {
+  ) -> Result<Vec<LogRecord>, LogError> {
     let mut connection = self.connection.clone();
     let pointer_key = current_partition_key(agent_id, session_id);
 
@@ -412,7 +421,7 @@ where
     let payloads: Vec<Vec<u8>> = entries.into_values().collect();
     let total_bytes: usize = payloads.iter().map(Vec::len).sum();
 
-    let mut messages = if total_bytes < self.compress_blocking_threshold {
+    let mut records = if total_bytes < self.compress_blocking_threshold {
       decompress_all(payloads)?
     } else {
       tokio::task::spawn_blocking(move || decompress_all(payloads))
@@ -420,17 +429,11 @@ where
         .map_err(LogError::Task)??
     };
 
-    // `HGETALL` does not guarantee a field order, so restore the
-    // chronological order explicitly. Message ids are ULIDs, whose
-    // lexicographic order matches their creation order.
-    messages.sort_by(|left, right| left.id.cmp(&right.id));
-
-    Ok(
-      messages
-        .into_iter()
-        .map(|log| Arc::unwrap_or_clone(log.message))
-        .collect(),
-    )
+    // `HGETALL` does not guarantee a field order, so restore a deterministic
+    // order. Message ids are ULIDs whose lexicographic order matches creation
+    // order; internal records are indexed by their deterministic ids.
+    records.sort_by(|left, right| left.id().cmp(right.id()));
+    Ok(records)
   }
 
   async fn drain_next_batch(
@@ -556,6 +559,27 @@ fn meta_key(agent_id: &str, session_id: &str) -> String {
   format!("{META_KEY_PREFIX}:{agent_id}:{session_id}")
 }
 
+/// Partition placement derived from a journal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordPlacement {
+  /// Written to the initial partition.
+  Preamble,
+  /// Opens a new conversation partition.
+  Condensation,
+  /// Written to the active conversation partition.
+  Active,
+}
+
+fn record_placement(record: &LogRecord) -> RecordPlacement {
+  if record.is_preamble() {
+    RecordPlacement::Preamble
+  } else if record.is_condensation() {
+    RecordPlacement::Condensation
+  } else {
+    RecordPlacement::Active
+  }
+}
+
 fn compress(json: &[u8], level: i32) -> Result<Vec<u8>, LogError> {
   let compressed = zstd::stream::encode_all(json, level).map_err(|error| {
     LogError::Compression {
@@ -565,31 +589,62 @@ fn compress(json: &[u8], level: i32) -> Result<Vec<u8>, LogError> {
   Ok(compressed)
 }
 
-fn decompress(compressed: &[u8]) -> Result<LogMessage, LogError> {
+fn decompress(compressed: &[u8]) -> Result<LogRecord, LogError> {
   let json = zstd::stream::decode_all(compressed).map_err(|error| {
     LogError::Decompression {
       message: error.to_string(),
     }
   })?;
-  let message = serde_json::from_slice(&json)?;
-  Ok(message)
+  let record = serde_json::from_slice(&json)?;
+  Ok(record)
 }
 
-/// Decompresses a batch of payloads, returning messages in the same order.
-fn decompress_all(payloads: Vec<Vec<u8>>) -> Result<Vec<LogMessage>, LogError> {
-  let mut messages = Vec::with_capacity(payloads.len());
+/// Decompresses a batch of payloads, returning records in the same order.
+fn decompress_all(payloads: Vec<Vec<u8>>) -> Result<Vec<LogRecord>, LogError> {
+  let mut records = Vec::with_capacity(payloads.len());
   for compressed in payloads {
-    messages.push(decompress(&compressed)?);
+    records.push(decompress(&compressed)?);
   }
-  Ok(messages)
+  Ok(records)
 }
 
 #[cfg(test)]
 mod tests {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  use async_trait::async_trait;
   use redis::Value;
   use redis_test::{MockCmd, MockRedisConnection};
+  use rig_core::completion::Message;
+  use rig_core::completion::message::{
+    AssistantContent, AssistantMessage, ToolCall, ToolFunction, ToolName,
+  };
+  use rstest::rstest;
+  use schemars::JsonSchema;
+  use serde::{Deserialize, Serialize};
+  use serde_json::json;
 
   use super::*;
+  use crate::{
+    memory::session::{Etiqueta, LogMessage, types::fix_now_millis},
+    tools::{
+      ActivityTool, ToolContext, ToolFailure, ToolInfrastructureError, Version,
+      WorkflowTool,
+      activities::{
+        ToolCallReference, ToolControl, ToolExecutionInput,
+        ToolFinalizationInput, ToolFinalizationReason, ToolHeartbeat,
+        ToolMaterializeInput, ToolProjectionInput, ToolProjectionOutput,
+        executor::ToolExecutor,
+      },
+      activity_tool,
+      registry::{ToolRegistry, activity_pending, workflow_pending},
+      store::{self, CallRecordState, ToolCallResult, ToolResultStatus},
+      workflow_tool,
+    },
+  };
 
   /// Small helper: builds storage over a mock connection with a very
   /// low blocking threshold by default, so tests can opt in to the
@@ -667,7 +722,7 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let ids = storage
-      .append(agent_id, session_id, vec![message.clone()])
+      .append(agent_id, session_id, vec![message.clone().into()])
       .await
       .expect("append should succeed");
 
@@ -710,7 +765,7 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let ids = storage
-      .append(agent_id, session_id, vec![message.clone()])
+      .append(agent_id, session_id, vec![message.clone().into()])
       .await
       .expect("duplicate append should do no write");
 
@@ -766,11 +821,11 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let first = storage
-      .append(agent_id, session_id, vec![preamble.clone()])
+      .append(agent_id, session_id, vec![preamble.clone().into()])
       .await
       .expect("first preamble append should succeed");
     let replay = storage
-      .append(agent_id, session_id, vec![preamble.clone()])
+      .append(agent_id, session_id, vec![preamble.clone().into()])
       .await
       .expect("replayed preamble append should succeed");
 
@@ -789,7 +844,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn find_active_message_reads_the_current_partition_entry() {
+  async fn find_active_record_reads_the_current_partition_entry() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let message_id = "01J000000000000000000013";
@@ -813,17 +868,18 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let found = storage
-      .find_active_message(agent_id, session_id, message_id)
+      .find_active_record(agent_id, session_id, message_id)
       .await
       .expect("lookup should succeed")
       .expect("the active partition contains the message");
+    let found = found.into_message().expect("record is a message");
 
     assert_eq!(found.id, message_id);
     assert_eq!(found.completion_output(), Some(completion_output));
   }
 
   #[tokio::test]
-  async fn find_active_message_returns_none_when_id_is_absent() {
+  async fn find_active_record_returns_none_when_id_is_absent() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let message_id = "01J000000000000000000014";
@@ -840,7 +896,7 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let found = storage
-      .find_active_message(agent_id, session_id, message_id)
+      .find_active_record(agent_id, session_id, message_id)
       .await
       .expect("lookup should succeed");
 
@@ -861,7 +917,10 @@ mod tests {
       Message::system("system prompt"),
     );
     let user = sample_message("01J000000000000000000011", agent_id, session_id);
-    let messages = vec![preamble.clone(), user.clone()];
+    let messages = vec![
+      LogRecord::from(preamble.clone()),
+      LogRecord::from(user.clone()),
+    ];
 
     let preamble_payload =
       compress(&serde_json::to_vec(&preamble).unwrap(), DEFAULT_ZSTD_LEVEL)
@@ -899,7 +958,7 @@ mod tests {
     let expected_ids: Vec<AppendOutcome> = messages
       .iter()
       .map(|message| AppendOutcome::Inserted {
-        message_id: message.id.clone(),
+        message_id: message.id().to_owned(),
       })
       .collect();
 
@@ -947,7 +1006,7 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let ids = storage
-      .append(agent_id, session_id, vec![message.clone()])
+      .append(agent_id, session_id, vec![message.clone().into()])
       .await
       .expect("append should succeed");
 
@@ -996,7 +1055,7 @@ mod tests {
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
     let ids = storage
-      .append(agent_id, session_id, vec![message.clone()])
+      .append(agent_id, session_id, vec![message.clone().into()])
       .await
       .expect("append should succeed");
 
@@ -1062,7 +1121,7 @@ mod tests {
       .append(
         agent_id,
         session_id,
-        vec![m1.clone(), m2.clone(), m3.clone()],
+        vec![m1.clone().into(), m2.clone().into(), m3.clone().into()],
       )
       .await
       .expect("append should succeed");
@@ -1124,7 +1183,7 @@ mod tests {
     let storage = storage_with_mock(mock, 16);
 
     let ids = storage
-      .append(agent_id, session_id, vec![message.clone()])
+      .append(agent_id, session_id, vec![message.clone().into()])
       .await
       .expect("append should succeed even via spawn_blocking");
 
@@ -1137,7 +1196,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn history_reads_from_partition_one_not_the_initial_partition() {
+  async fn active_records_restore_order_from_message_ids() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let m1 = sample_message("01J000000000000000000001", agent_id, session_id);
@@ -1151,8 +1210,8 @@ mod tests {
     let pointer_key = current_partition_key(agent_id, session_id);
     let part_key = partition_key(agent_id, session_id, 1);
 
-    // Entries are returned out of order on purpose to prove `history`
-    // restores chronological order from the ULID ids.
+    // Entries are returned out of order on purpose to verify deterministic
+    // order is restored from the ULID ids.
     let mock = MockRedisConnection::new(vec![
       MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(0_i64)),
       MockCmd::new(
@@ -1173,22 +1232,19 @@ mod tests {
 
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
-    let history = storage
-      .history(agent_id, session_id)
+    let records = storage
+      .active_records(agent_id, session_id)
       .await
-      .expect("history should succeed");
+      .expect("records should be readable");
 
     assert_eq!(
-      history,
-      vec![
-        Arc::unwrap_or_clone(m1.message),
-        Arc::unwrap_or_clone(m2.message),
-      ]
+      records.iter().map(LogRecord::id).collect::<Vec<_>>(),
+      vec![m1.id.as_str(), m2.id.as_str()]
     );
   }
 
   #[tokio::test]
-  async fn history_without_pointer_reads_an_empty_partition() {
+  async fn active_records_without_pointer_are_empty() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
 
@@ -1207,16 +1263,16 @@ mod tests {
 
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
 
-    let history = storage
-      .history(agent_id, session_id)
+    let records = storage
+      .active_records(agent_id, session_id)
       .await
-      .expect("history should succeed");
+      .expect("records should be readable");
 
-    assert_eq!(history, Vec::new());
+    assert_eq!(records.len(), 0);
   }
 
   #[tokio::test]
-  async fn history_decompresses_large_partition_via_spawn_blocking() {
+  async fn active_records_decompress_large_partition_via_spawn_blocking() {
     let agent_id = "agent-1";
     let session_id = "sess-1";
     let m1 = sample_message("01J000000000000000000001", agent_id, session_id);
@@ -1253,17 +1309,14 @@ mod tests {
     // onto the blocking pool.
     let storage = storage_with_mock(mock, 16);
 
-    let history = storage
-      .history(agent_id, session_id)
+    let records = storage
+      .active_records(agent_id, session_id)
       .await
-      .expect("history should succeed even via spawn_blocking");
+      .expect("records should be readable via spawn_blocking");
 
     assert_eq!(
-      history,
-      vec![
-        Arc::unwrap_or_clone(m1.message),
-        Arc::unwrap_or_clone(m2.message),
-      ]
+      records.iter().map(LogRecord::id).collect::<Vec<_>>(),
+      vec![m1.id.as_str(), m2.id.as_str()]
     );
   }
 
@@ -1423,6 +1476,104 @@ mod tests {
       .expect("delete_session should succeed");
   }
 
+  #[tokio::test]
+  async fn append_internal_record_uses_the_active_partition() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let record = crate::tools::store::start_record(
+      agent_id, session_id, "message", "call-1",
+    )
+    .expect("record builds");
+    let payload = compress(
+      &serde_json::to_vec(&record).expect("record serializes"),
+      DEFAULT_ZSTD_LEVEL,
+    )
+    .expect("payload compresses");
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
+    let expected_pipeline = redis::pipe()
+      .atomic()
+      .set(&pointer_key, FIRST_CONVERSATION_PARTITION)
+      .hset_nx(&part_key, record.id(), &payload)
+      .clone();
+    let mock = MockRedisConnection::new(vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::with_values(
+        expected_pipeline,
+        Ok(vec![Value::Array(vec![Value::Okay, Value::Int(1)])]),
+      ),
+    ])
+    .assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let outcomes = storage
+      .append(agent_id, session_id, vec![record.clone()])
+      .await
+      .expect("append succeeds");
+
+    assert_eq!(
+      outcomes,
+      vec![AppendOutcome::Inserted {
+        message_id: record.id().to_owned()
+      }]
+    );
+  }
+
+  #[tokio::test]
+  async fn internal_records_are_read_as_journal_records() {
+    let agent_id = "agent-1";
+    let session_id = "sess-1";
+    let record = crate::tools::store::start_record(
+      agent_id, session_id, "message", "call-1",
+    )
+    .expect("record builds");
+    let payload = compress(
+      &serde_json::to_vec(&record).expect("record serializes"),
+      DEFAULT_ZSTD_LEVEL,
+    )
+    .expect("payload compresses");
+    let pointer_key = current_partition_key(agent_id, session_id);
+    let part_key =
+      partition_key(agent_id, session_id, FIRST_CONVERSATION_PARTITION);
+    let map = Value::Map(vec![(
+      Value::BulkString(record.id().as_bytes().to_vec()),
+      Value::BulkString(payload.clone()),
+    )]);
+    let commands = vec![
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::new(
+        redis::cmd("HGET").arg(&part_key).arg(record.id()),
+        Ok(payload.clone()),
+      ),
+      MockCmd::new(redis::cmd("GET").arg(&pointer_key), Ok(Value::Nil)),
+      MockCmd::new(redis::cmd("HGETALL").arg(&part_key), Ok(map)),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+
+    let found = storage
+      .find_active_record(agent_id, session_id, record.id())
+      .await
+      .expect("lookup succeeds")
+      .expect("record exists");
+    assert_eq!(found.id(), record.id());
+    let active = storage
+      .active_records(agent_id, session_id)
+      .await
+      .expect("records read");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active.first().expect("one active record").id(), record.id());
+    assert!(
+      active
+        .first()
+        .expect("one active record")
+        .as_internal()
+        .is_some()
+    );
+  }
+
   // --- SessionMetaStore --------------------------------------------
 
   #[tokio::test]
@@ -1485,5 +1636,574 @@ mod tests {
       .delete_meta(agent_id, session_id)
       .await
       .expect("delete_meta should succeed");
+  }
+
+  // --- Tool flows over Redis ---------------------------------------
+
+  const TOOL_AGENT_ID: &str = "agent-tools";
+  const TOOL_SESSION_ID: &str = "session-tools";
+  const TOOL_MESSAGE_ID: &str = "01JGFJJZ00AAAAAAAAAAAAAAAA";
+  const TOOL_CALL_ID: &str = "call-1";
+  const TOOL_VERSION: &str = "1.0.0";
+  const ECHO_TOOL: &str = "echo";
+  const INVOICE_TOOL: &str = "invoice_review";
+  const FIXED_NOW_MILLIS: i64 = 1_700_000_000_000;
+
+  #[derive(Debug, Deserialize, JsonSchema)]
+  struct RedisEchoArgs {
+    text: String,
+  }
+
+  #[derive(Debug, Serialize)]
+  struct RedisEchoOutput {
+    value: String,
+  }
+
+  #[derive(Debug, Serialize)]
+  struct RedisEchoError;
+
+  struct RedisEchoTool {
+    calls: Arc<AtomicUsize>,
+  }
+
+  #[activity_tool(
+    name = "echo",
+    version = "1.0.0",
+    description = "Echo text.",
+    idempotency = "natural",
+    concurrency = safe
+  )]
+  impl ActivityTool for RedisEchoTool {
+    type Args = RedisEchoArgs;
+    type Output = RedisEchoOutput;
+    type Error = RedisEchoError;
+
+    async fn call(
+      &self,
+      ctx: &ToolContext,
+      args: RedisEchoArgs,
+    ) -> Result<RedisEchoOutput, ToolFailure<RedisEchoError>> {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      ctx.heartbeat().await?;
+      Ok(RedisEchoOutput { value: args.text })
+    }
+  }
+
+  #[derive(Debug, Deserialize, JsonSchema)]
+  struct RedisInvoiceArgs {
+    invoice_id: String,
+    lines: Vec<String>,
+    secret: String,
+  }
+
+  #[derive(Debug, Deserialize, JsonSchema)]
+  struct RedisInvoiceView {
+    invoice_id: String,
+  }
+
+  #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+  struct RedisInvoiceDecision {
+    requires_approval: bool,
+  }
+
+  #[derive(Debug, Serialize)]
+  struct RedisInvoiceReport {
+    invoice_id: String,
+    requires_approval: bool,
+    payload: String,
+  }
+
+  #[derive(Debug, Serialize)]
+  struct RedisInvoiceError;
+
+  struct RedisInvoiceTool {
+    calls: Arc<AtomicUsize>,
+  }
+
+  #[workflow_tool(
+    name = "invoice_review",
+    version = "1.0.0",
+    description = "Review an invoice."
+  )]
+  impl WorkflowTool for RedisInvoiceTool {
+    type Args = RedisInvoiceArgs;
+    type View = RedisInvoiceView;
+    type Decision = RedisInvoiceDecision;
+    type Output = RedisInvoiceReport;
+    type Error = RedisInvoiceError;
+
+    fn decide(view: RedisInvoiceView) -> RedisInvoiceDecision {
+      RedisInvoiceDecision {
+        requires_approval: view.invoice_id.starts_with("VIP-"),
+      }
+    }
+
+    fn materialize(
+      &self,
+      args: RedisInvoiceArgs,
+      decision: RedisInvoiceDecision,
+    ) -> impl Future<
+      Output = Result<RedisInvoiceReport, ToolFailure<RedisInvoiceError>>,
+    > + Send {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      drop(args.secret);
+      std::future::ready(Ok(RedisInvoiceReport {
+        invoice_id: args.invoice_id,
+        requires_approval: decision.requires_approval,
+        payload: args.lines.join(","),
+      }))
+    }
+  }
+
+  struct RedisTestHeartbeat;
+
+  #[async_trait]
+  impl ToolHeartbeat for RedisTestHeartbeat {
+    async fn beat(&self) -> Result<(), ToolInfrastructureError> {
+      Ok(())
+    }
+  }
+
+  fn activity_registry(tool: RedisEchoTool) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    registry.push_pending(activity_pending(tool));
+    registry.finalize().expect("activity registry builds");
+    registry
+  }
+
+  fn workflow_registry(tool: RedisInvoiceTool) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    registry.push_pending(workflow_pending(tool));
+    registry.finalize().expect("workflow registry builds");
+    registry
+  }
+
+  fn assistant_call_payload(
+    tool_name: &str,
+    args: serde_json::Value,
+  ) -> Vec<u8> {
+    let call = ToolCall::from_wire(
+      TOOL_CALL_ID,
+      ToolFunction::new(
+        ToolName::new(tool_name).expect("tool name is valid"),
+        args,
+      ),
+    );
+    let message = Message::Assistant(AssistantMessage::new(vec![
+      AssistantContent::ToolCall(call),
+    ]));
+    let stored = LogMessage::with_id(
+      TOOL_MESSAGE_ID,
+      TOOL_AGENT_ID,
+      "Agent Smith",
+      TOOL_SESSION_ID,
+      FIXED_NOW_MILLIS,
+      Etiqueta::None,
+      message,
+    );
+    compress(
+      &serde_json::to_vec(&stored).expect("message serializes"),
+      DEFAULT_ZSTD_LEVEL,
+    )
+    .expect("message compresses")
+  }
+
+  fn compressed_record(record: &LogRecord) -> Vec<u8> {
+    compress(
+      &serde_json::to_vec(record).expect("record serializes"),
+      DEFAULT_ZSTD_LEVEL,
+    )
+    .expect("record compresses")
+  }
+
+  fn start_record_parts() -> (String, Vec<u8>) {
+    let record = store::start_record(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      TOOL_MESSAGE_ID,
+      TOOL_CALL_ID,
+    )
+    .expect("start record builds");
+    let id = record.id().to_owned();
+    (id, compressed_record(&record))
+  }
+
+  fn result_record_parts(
+    status: ToolResultStatus,
+    content: &str,
+  ) -> (String, Vec<u8>) {
+    let record =
+      ToolCallResult::new(TOOL_MESSAGE_ID, TOOL_CALL_ID, status, content)
+        .into_record(TOOL_AGENT_ID, TOOL_SESSION_ID)
+        .expect("result record builds");
+    let id = record.id().to_owned();
+    (id, compressed_record(&record))
+  }
+
+  fn tool_call() -> ToolCallReference {
+    ToolCallReference::new(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      TOOL_MESSAGE_ID,
+      TOOL_CALL_ID,
+    )
+  }
+
+  fn tool_version() -> Version {
+    Version::parse(TOOL_VERSION).expect("version is valid")
+  }
+
+  fn pointer_get(pointer_key: &str) -> MockCmd {
+    MockCmd::new(redis::cmd("GET").arg(pointer_key), Ok(1_i64))
+  }
+
+  fn hget_cmd(part_key: &str, field: &str, value: Value) -> MockCmd {
+    MockCmd::new(redis::cmd("HGET").arg(part_key).arg(field), Ok(value))
+  }
+
+  fn hset_nx_pipeline(
+    part_key: &str,
+    field: &str,
+    payload: &[u8],
+    inserted: bool,
+  ) -> MockCmd {
+    let pipeline = redis::pipe()
+      .atomic()
+      .hset_nx(part_key, field, payload)
+      .clone();
+    MockCmd::with_values(
+      pipeline,
+      Ok(vec![Value::Array(vec![Value::Int(i64::from(inserted))])]),
+    )
+  }
+
+  #[tokio::test]
+  async fn activity_tool_flow_persists_records_and_retry_does_not_rerun() {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let (start_id, start_payload) = start_record_parts();
+    let output = RedisEchoOutput {
+      value: "hello".to_owned(),
+    };
+    let output_json =
+      serde_json::to_string(&output).expect("output serializes");
+    let (result_id, result_payload) =
+      result_record_parts(ToolResultStatus::Success, &output_json);
+    let assistant_payload =
+      assistant_call_payload(ECHO_TOOL, json!({"text": "hello"}));
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::Nil),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &start_id, Value::Nil),
+      pointer_get(&pointer_key),
+      hget_cmd(
+        &part_key,
+        TOOL_MESSAGE_ID,
+        Value::BulkString(assistant_payload),
+      ),
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &start_id, &start_payload, true),
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &result_id, &result_payload, true),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::BulkString(result_payload)),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = activity_registry(RedisEchoTool {
+      calls: Arc::clone(&calls),
+    });
+    let executor = ToolExecutor::new(&storage, &registry);
+    let input = ToolExecutionInput::new(tool_call(), ECHO_TOOL, tool_version());
+    let heartbeat: Arc<dyn ToolHeartbeat> = Arc::new(RedisTestHeartbeat);
+
+    let first = executor
+      .execute(&input, Arc::clone(&heartbeat))
+      .await
+      .expect("first execution succeeds");
+    let retry = executor
+      .execute(&input, heartbeat)
+      .await
+      .expect("retry reads the stored result");
+
+    assert_eq!(first.status(), ToolResultStatus::Success);
+    assert_eq!(retry.status(), ToolResultStatus::Success);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+  }
+
+  #[rstest]
+  #[case(false, ToolResultStatus::NotExecuted, "tool was not executed")]
+  #[case(true, ToolResultStatus::Unknown, "tool result unknown")]
+  #[tokio::test]
+  async fn non_idempotent_finalization_derives_state_from_redis_start_marker(
+    #[case] started: bool,
+    #[case] expected_status: ToolResultStatus,
+    #[case] expected_content: &str,
+  ) {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let (start_id, start_payload) = start_record_parts();
+    let (result_id, expected_payload) =
+      result_record_parts(expected_status, expected_content);
+    let start_response = if started {
+      Value::BulkString(start_payload)
+    } else {
+      Value::Nil
+    };
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::Nil),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &start_id, start_response),
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &result_id, &expected_payload, true),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let registry = ToolRegistry::new();
+    let executor = ToolExecutor::new(&storage, &registry);
+
+    let output = executor
+      .finalize(&ToolFinalizationInput::new(
+        tool_call(),
+        ToolFinalizationReason::NonIdempotentFailure,
+      ))
+      .await
+      .expect("finalization stores a result");
+
+    assert_eq!(output.status(), expected_status);
+  }
+
+  #[tokio::test]
+  async fn existing_redis_result_wins_over_finalization() {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let (result_id, winner_payload) =
+      result_record_parts(ToolResultStatus::Success, "stored winner");
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::BulkString(winner_payload)),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let registry = ToolRegistry::new();
+    let executor = ToolExecutor::new(&storage, &registry);
+
+    let output = executor
+      .finalize(&ToolFinalizationInput::new(
+        tool_call(),
+        ToolFinalizationReason::NonIdempotentFailure,
+      ))
+      .await
+      .expect("existing result is returned");
+
+    assert_eq!(output.status(), ToolResultStatus::Success);
+  }
+
+  #[tokio::test]
+  async fn finalization_confirms_append_and_retry_reads_same_redis_status() {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let reason = ToolFinalizationReason::RetriesExhausted;
+    let (result_id, result_payload) =
+      result_record_parts(reason.status(), reason.content());
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &result_id, &result_payload, true),
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &result_id, &result_payload, false),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::BulkString(result_payload)),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let registry = ToolRegistry::new();
+    let executor = ToolExecutor::new(&storage, &registry);
+    let input = ToolFinalizationInput::new(tool_call(), reason);
+
+    let first = executor.finalize(&input).await.expect("first stores");
+    let retry = executor.finalize(&input).await.expect("retry reads");
+
+    assert_eq!(first.status(), ToolResultStatus::RetriesExhausted);
+    assert_eq!(retry.status(), ToolResultStatus::RetriesExhausted);
+  }
+
+  #[tokio::test]
+  async fn workflow_projection_reads_only_declared_fields_from_redis_message() {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let assistant_payload = assistant_call_payload(
+      INVOICE_TOOL,
+      json!({
+        "invoice_id": "VIP-7",
+        "lines": ["line-a", "line-b"],
+        "secret": "hidden",
+      }),
+    );
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hget_cmd(
+        &part_key,
+        TOOL_MESSAGE_ID,
+        Value::BulkString(assistant_payload),
+      ),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = workflow_registry(RedisInvoiceTool {
+      calls: Arc::clone(&calls),
+    });
+    let control = ToolControl::new(&storage, &registry);
+    let input =
+      ToolProjectionInput::new(tool_call(), INVOICE_TOOL, tool_version());
+
+    let output = control
+      .read_projection(&input)
+      .await
+      .expect("projection succeeds");
+
+    assert_eq!(
+      output,
+      ToolProjectionOutput::projection(json!({"invoice_id": "VIP-7"}))
+    );
+    let rendered = serde_json::to_string(&output).expect("output serializes");
+    assert!(!rendered.contains("hidden"));
+    assert!(!rendered.contains("line-a"));
+  }
+
+  #[tokio::test]
+  async fn workflow_materialization_stores_large_redis_result_and_retry_is_idempotent()
+   {
+    let _clock = fix_now_millis(FIXED_NOW_MILLIS);
+    let pointer_key = current_partition_key(TOOL_AGENT_ID, TOOL_SESSION_ID);
+    let part_key = partition_key(
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      FIRST_CONVERSATION_PARTITION,
+    );
+    let lines = vec!["payload-segment".to_owned(); 600];
+    let args = json!({
+      "invoice_id": "VIP-7",
+      "lines": lines,
+      "secret": "hidden",
+    });
+    let assistant_payload = assistant_call_payload(INVOICE_TOOL, args);
+    let expected_report = serde_json::to_string(&RedisInvoiceReport {
+      invoice_id: "VIP-7".to_owned(),
+      requires_approval: true,
+      payload: lines.join(","),
+    })
+    .expect("report serializes");
+    assert!(
+      expected_report.len() > DEFAULT_COMPRESS_BLOCKING_THRESHOLD,
+      "the stored report must exceed the Redis blocking threshold"
+    );
+    let (result_id, result_payload) =
+      result_record_parts(ToolResultStatus::Success, &expected_report);
+    let (start_id, _) = start_record_parts();
+    let commands = vec![
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::Nil),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &start_id, Value::Nil),
+      pointer_get(&pointer_key),
+      hget_cmd(
+        &part_key,
+        TOOL_MESSAGE_ID,
+        Value::BulkString(assistant_payload),
+      ),
+      pointer_get(&pointer_key),
+      hset_nx_pipeline(&part_key, &result_id, &result_payload, true),
+      pointer_get(&pointer_key),
+      hget_cmd(
+        &part_key,
+        &result_id,
+        Value::BulkString(result_payload.clone()),
+      ),
+      pointer_get(&pointer_key),
+      hget_cmd(&part_key, &result_id, Value::BulkString(result_payload)),
+    ];
+    let mock =
+      MockRedisConnection::new(commands).assert_all_commands_consumed();
+    let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = workflow_registry(RedisInvoiceTool {
+      calls: Arc::clone(&calls),
+    });
+    let control = ToolControl::new(&storage, &registry);
+    let input = ToolMaterializeInput::new(
+      tool_call(),
+      INVOICE_TOOL,
+      tool_version(),
+      json!({"requires_approval": true}),
+    );
+
+    let output = control
+      .materialize(&input)
+      .await
+      .expect("materialization succeeds");
+    assert_eq!(output.status(), ToolResultStatus::Success);
+    let rendered = serde_json::to_string(&output).expect("output serializes");
+    assert!(!rendered.contains("payload-segment"));
+    assert_eq!(
+      serde_json::from_str::<serde_json::Value>(&rendered)
+        .expect("output is JSON")
+        .as_object()
+        .map(serde_json::Map::len),
+      Some(1)
+    );
+    let CallRecordState::Terminal(stored) = store::call_state(
+      &storage,
+      TOOL_AGENT_ID,
+      TOOL_SESSION_ID,
+      TOOL_MESSAGE_ID,
+      TOOL_CALL_ID,
+    )
+    .await
+    .expect("stored result reads") else {
+      panic!("materialized result is terminal");
+    };
+    assert_eq!(stored.status(), ToolResultStatus::Success);
+    assert_eq!(stored.content(), expected_report);
+    assert!(stored.content().len() > DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
+    let retry = control
+      .materialize(&input)
+      .await
+      .expect("retry reads stored status");
+    assert_eq!(retry.status(), ToolResultStatus::Success);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
   }
 }

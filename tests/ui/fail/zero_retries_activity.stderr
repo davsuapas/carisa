@@ -1,0 +1,5 @@
+error: `retries` must be greater than zero
+  --> tests/ui/fail/zero_retries_activity.rs:16:13
+   |
+16 |   retries = 0,
+   |             ^

@@ -1,0 +1,11 @@
+error[E0603]: module `registry` is private
+ --> tests/ui/fail/private_registry.rs:2:25
+  |
+2 | use carisa_core::tools::registry::ToolRegistry;
+  |                         ^^^^^^^^ private module
+  |
+note: the module `registry` is defined here
+ --> src/tools.rs
+  |
+  | pub(crate) mod registry;
+  | ^^^^^^^^^^^^^^^^^^^^^^^

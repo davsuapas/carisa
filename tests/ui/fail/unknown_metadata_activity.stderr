@@ -1,0 +1,5 @@
+error: unknown tool metadata `timeout_policy`
+  --> tests/ui/fail/unknown_metadata_activity.rs:18:3
+   |
+18 |   timeout_policy = "none"
+   |   ^^^^^^^^^^^^^^

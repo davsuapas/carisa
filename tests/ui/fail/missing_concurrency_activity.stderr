@@ -1,0 +1,12 @@
+error: missing required `concurrency` metadata for activity tool
+  --> tests/ui/fail/missing_concurrency_activity.rs:12:1
+   |
+12 | / #[activity_tool(
+13 | |   name = "search",
+14 | |   version = "1.0.0",
+15 | |   description = "Search.",
+16 | |   idempotency = "natural"
+17 | | )]
+   | |__^
+   |
+   = note: this error originates in the attribute macro `activity_tool` (in Nightly builds, run with -Z macro-backtrace for more info)
