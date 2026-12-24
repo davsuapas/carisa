@@ -225,7 +225,7 @@ name = "carisa-core"
 version = "0.0.1"
 dependencies = [
  "async-trait",
- "carisa-tools-macros",
+ "carisa-macros",
  "derive_builder",
  "futures",
  "futures-util",
@@ -253,7 +253,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "carisa-tools-macros"
+name = "carisa-macros"
 version = "0.0.1"
 dependencies = [
  "proc-macro2",

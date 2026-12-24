@@ -1,5 +1,5 @@
 [package]
-name = "carisa-tools-macros"
+name = "carisa-macros"
 description = "Attribute macros for defining Carisa tools."
 authors = ["David Suárez Pascual <dav.sua.pas@gmail.com>"]
 version = "0.0.1"
