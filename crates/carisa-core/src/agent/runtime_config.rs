@@ -17,6 +17,8 @@
 //! is inherited from the platform default in [`ActivitiesConfig`], then from
 //! `ResolvedRetry::default`. Resolution happens in the workflow through
 //! `resolve_retry`, once per activity, so published input stays declarative.
+//! The completion activity defaults to two attempts when neither the activity
+//! nor the platform sets a maximum; every other activity defaults to five.
 //!
 //! Each [`AgentPlatform`](super::AgentPlatform) configures one task queue.
 //! Its [`super::Worker`] polls that queue, and a [`super::WorkerSet`] requires
@@ -33,10 +35,14 @@
             not deserialize from the JSON contract"
 )]
 
+use std::time::Duration;
+
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::error::PlatformError;
+use crate::stream::RetryWindow;
+use crate::stream::retry::deadline_margin;
 
 /// Default task queue used when the configuration omits one.
 const DEFAULT_TASK_QUEUE: &str = "carisa-agents";
@@ -54,8 +60,14 @@ const DEFAULT_START_TO_CLOSE_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_LLM_START_TO_CLOSE_TIMEOUT_MS: u64 = 600_000;
 /// Default heartbeat interval for the completion activity.
 const DEFAULT_LLM_HEARTBEAT_TIMEOUT_MS: u64 = 60_000;
+/// Margin added to the maximum stream window for the publish default.
+const DEFAULT_PUBLISH_START_TO_CLOSE_MARGIN_MS: u64 = 5_000;
+/// Upper bound for the default publish heartbeat.
+const DEFAULT_PUBLISH_MAX_HEARTBEAT_MS: u64 = 20_000;
 /// Default number of activity attempts.
 const DEFAULT_MAXIMUM_ATTEMPTS: u32 = 5;
+/// Default number of completion attempts before Temporal stops retrying.
+const DEFAULT_LLM_MAXIMUM_ATTEMPTS: u32 = 2;
 /// Default first retry interval.
 const DEFAULT_INITIAL_INTERVAL_MS: u64 = 100;
 /// Default retry backoff multiplier.
@@ -102,9 +114,14 @@ impl AgentRuntimeConfig {
   ///
   /// [`PlatformError::Invalid`] for an empty task queue, a non-positive
   /// timeout, a zero iteration limit, a zero heartbeat, a heartbeat that is
-  /// not below the completion start-to-close timeout, an out-of-range retry
-  /// interval, or a retry count below one.
-  pub(crate) fn validate(&self) -> Result<(), PlatformError> {
+  /// not below the activity start-to-close timeout, an out-of-range retry
+  /// interval, a retry count below one, or a publish start-to-close timeout
+  /// that does not cover the maximum configured stream window plus the
+  /// derived deadline margin.
+  pub(crate) fn validate(
+    &self,
+    max_stream_window: RetryWindow,
+  ) -> Result<(), PlatformError> {
     if self.worker.task_queue.trim().is_empty() {
       return Err(PlatformError::invalid(
         "agent_runtime.worker.task_queue",
@@ -158,6 +175,12 @@ impl AgentRuntimeConfig {
         "must be less than the start-to-close timeout",
       ));
     }
+
+    resolve_publish(
+      &self.activities.publish,
+      max_stream_window,
+      &self.activities.default_retry,
+    )?;
 
     Ok(())
   }
@@ -394,6 +417,9 @@ pub struct ActivitiesConfig {
   /// Settings for the completion activity.
   #[builder(default)]
   llm: LlmSettings,
+  /// Settings for the workflow publishing activity.
+  #[builder(default)]
+  publish: PublishSettings,
   /// Retry values inherited by every activity that leaves them unset.
   ///
   /// The default has every field unset, so activities fall back to
@@ -411,6 +437,11 @@ impl ActivitiesConfig {
   /// Returns the completion activity settings.
   pub const fn llm(&self) -> &LlmSettings {
     &self.llm
+  }
+
+  /// Returns the workflow publishing activity settings.
+  pub const fn publish(&self) -> &PublishSettings {
+    &self.publish
   }
 
   /// Returns the platform-wide retry overrides.
@@ -470,6 +501,162 @@ impl LlmSettings {
   pub const fn heartbeat_timeout_ms(&self) -> u64 {
     self.heartbeat_timeout_ms
   }
+}
+
+/// Temporal scheduling attributes and heartbeat for the publishing activity.
+///
+/// `start_to_close_timeout_ms` defaults to the platform's maximum configured
+/// stream window plus `5 s`. `schedule_to_close_timeout_ms` is optional and
+/// retry overrides inherit the platform defaults. `heartbeat_timeout_ms`
+/// defaults to `min(20 s, start_to_close / 2)`.
+#[derive(Builder, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[builder(pattern = "owned", derive(Clone, Debug))]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PublishSettings {
+  /// Scheduling attributes; omitted timeouts resolve from the stream window.
+  #[builder(default)]
+  schedule: PublishSchedule,
+  /// Heartbeat timeout; omitted resolves to `min(20 s, start_to_close / 2)`.
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  heartbeat_timeout_ms: Option<u64>,
+}
+
+impl PublishSettings {
+  /// Returns the publishing scheduling attributes.
+  pub const fn schedule(&self) -> &PublishSchedule {
+    &self.schedule
+  }
+
+  /// Returns the explicit heartbeat timeout, when configured.
+  pub const fn heartbeat_timeout_ms(&self) -> Option<u64> {
+    self.heartbeat_timeout_ms
+  }
+}
+
+/// Scheduling attributes of the publishing activity before defaults apply.
+#[derive(Builder, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[builder(pattern = "owned", derive(Clone, Debug))]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PublishSchedule {
+  /// Maximum duration of one attempt.
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  start_to_close_timeout_ms: Option<u64>,
+  /// Maximum duration including retries, if any.
+  #[builder(default, setter(strip_option))]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  schedule_to_close_timeout_ms: Option<u64>,
+  /// Retry overrides for this activity.
+  #[builder(default)]
+  retry: RetryConfig,
+}
+
+impl PublishSchedule {
+  /// Returns the explicit start-to-close timeout, when configured.
+  pub const fn start_to_close_timeout_ms(&self) -> Option<u64> {
+    self.start_to_close_timeout_ms
+  }
+
+  /// Returns the schedule-to-close timeout, when configured.
+  pub const fn schedule_to_close_timeout_ms(&self) -> Option<u64> {
+    self.schedule_to_close_timeout_ms
+  }
+
+  /// Returns the retry overrides.
+  pub const fn retry(&self) -> &RetryConfig {
+    &self.retry
+  }
+}
+
+/// Concrete publish scheduling and heartbeat values after defaults apply.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ResolvedPublishSettings {
+  pub(crate) start_to_close_timeout_ms: u64,
+  pub(crate) schedule_to_close_timeout_ms: Option<u64>,
+  pub(crate) retry: ResolvedRetry,
+  pub(crate) heartbeat_timeout_ms: u64,
+}
+
+/// Resolves publish defaults and validates every resolved value with its path.
+pub(super) fn resolve_publish(
+  settings: &PublishSettings,
+  max_stream_window: RetryWindow,
+  platform_retry: &RetryConfig,
+) -> Result<ResolvedPublishSettings, PlatformError> {
+  const START_PATH: &str =
+    "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms";
+  const TOTAL_PATH: &str =
+    "agent_runtime.activities.publish.schedule.schedule_to_close_timeout_ms";
+  const RETRY_PATH: &str = "agent_runtime.activities.publish.schedule.retry";
+  const HEARTBEAT_PATH: &str =
+    "agent_runtime.activities.publish.heartbeat_timeout_ms";
+
+  let default_start = max_stream_window
+    .millis()
+    .checked_add(DEFAULT_PUBLISH_START_TO_CLOSE_MARGIN_MS)
+    .ok_or_else(|| {
+      PlatformError::invalid(
+        START_PATH,
+        "default start-to-close timeout overflows",
+      )
+    })?;
+  let start_to_close = settings
+    .schedule
+    .start_to_close_timeout_ms
+    .unwrap_or(default_start);
+  if start_to_close == 0 {
+    return Err(PlatformError::invalid(
+      START_PATH,
+      "must be greater than zero",
+    ));
+  }
+  if let Some(total) = settings.schedule.schedule_to_close_timeout_ms
+    && total < start_to_close
+  {
+    return Err(PlatformError::invalid(
+      TOTAL_PATH,
+      "must be at least the start-to-close timeout",
+    ));
+  }
+  validate_retry_overrides(RETRY_PATH, &settings.schedule.retry)?;
+  let retry = resolve_retry(&settings.schedule.retry, platform_retry);
+  validate_resolved_retry(RETRY_PATH, &retry)?;
+  let margin = deadline_margin(Duration::from_millis(start_to_close));
+  let margin_ms = u64::try_from(margin.as_millis()).unwrap_or(u64::MAX);
+  let required = max_stream_window.millis().saturating_add(margin_ms);
+  if start_to_close < required {
+    return Err(PlatformError::invalid(
+      START_PATH,
+      "must cover the maximum stream window plus the deadline margin",
+    ));
+  }
+  let heartbeat = settings.heartbeat_timeout_ms.unwrap_or_else(|| {
+    DEFAULT_PUBLISH_MAX_HEARTBEAT_MS.min(start_to_close / 2)
+  });
+  if heartbeat == 0 {
+    return Err(PlatformError::invalid(
+      HEARTBEAT_PATH,
+      "must be greater than zero",
+    ));
+  }
+  if heartbeat >= start_to_close {
+    return Err(PlatformError::invalid(
+      HEARTBEAT_PATH,
+      "must be less than the start-to-close timeout",
+    ));
+  }
+
+  Ok(ResolvedPublishSettings {
+    start_to_close_timeout_ms: start_to_close,
+    schedule_to_close_timeout_ms: settings
+      .schedule
+      .schedule_to_close_timeout_ms,
+    retry,
+    heartbeat_timeout_ms: heartbeat,
+  })
 }
 
 /// Temporal scheduling attributes for one activity.
@@ -641,8 +828,27 @@ pub(super) fn resolve_retry(
   activity: &RetryConfig,
   platform: &RetryConfig,
 ) -> ResolvedRetry {
-  let fallback = ResolvedRetry::default();
+  resolve_retry_with_fallback(activity, platform, ResolvedRetry::default())
+}
 
+/// Resolves the LLM activity retry, whose default attempt budget is two.
+pub(super) fn resolve_llm_retry(
+  activity: &RetryConfig,
+  platform: &RetryConfig,
+) -> ResolvedRetry {
+  let fallback = ResolvedRetry {
+    maximum_attempts: DEFAULT_LLM_MAXIMUM_ATTEMPTS,
+    ..ResolvedRetry::default()
+  };
+  resolve_retry_with_fallback(activity, platform, fallback)
+}
+
+/// Merges overrides over a fallback used when neither level declares a field.
+fn resolve_retry_with_fallback(
+  activity: &RetryConfig,
+  platform: &RetryConfig,
+  fallback: ResolvedRetry,
+) -> ResolvedRetry {
   ResolvedRetry {
     maximum_attempts: activity
       .maximum_attempts
@@ -680,8 +886,14 @@ mod tests {
 
   use super::*;
 
+  fn default_window() -> RetryWindow {
+    RetryWindow::from_millis(30_000).expect("positive window")
+  }
+
   fn invalid(config: &AgentRuntimeConfig, expected: &str) {
-    let error = config.validate().expect_err("the configuration is invalid");
+    let error = config
+      .validate(default_window())
+      .expect_err("the configuration is invalid");
 
     assert!(
       error.to_string().contains(expected),
@@ -692,7 +904,7 @@ mod tests {
   #[test]
   fn defaults_are_valid() {
     AgentRuntimeConfig::default()
-      .validate()
+      .validate(default_window())
       .expect("defaults are valid");
   }
 
@@ -1140,5 +1352,250 @@ mod tests {
     #[case] expected: &str,
   ) {
     invalid(&config, expected);
+  }
+
+  #[test]
+  fn publish_defaults_follow_the_maximum_stream_window() {
+    let default_window = default_window();
+    let resolved = resolve_publish(
+      &PublishSettings::default(),
+      default_window,
+      &RetryConfig::default(),
+    )
+    .expect("default publish settings are valid");
+
+    assert_eq!(resolved.start_to_close_timeout_ms, 35_000);
+    assert_eq!(resolved.schedule_to_close_timeout_ms, None);
+    assert_eq!(resolved.heartbeat_timeout_ms, 17_500);
+    assert_eq!(resolved.retry, ResolvedRetry::default());
+
+    let large_window =
+      RetryWindow::from_millis(60_000).expect("positive window");
+    let large = resolve_publish(
+      &PublishSettings::default(),
+      large_window,
+      &RetryConfig::default(),
+    )
+    .expect("large publish settings are valid");
+    assert_eq!(large.start_to_close_timeout_ms, 65_000);
+    assert_eq!(large.heartbeat_timeout_ms, 20_000);
+  }
+
+  #[test]
+  fn publish_json_reads_overrides_and_applies_defaults() {
+    let config: AgentRuntimeConfig =
+      serde_json::from_value(serde_json::json!({
+        "activities": {
+          "publish": {
+            "schedule": {
+              "start_to_close_timeout_ms": 120_000,
+              "schedule_to_close_timeout_ms": 200_000,
+              "retry": { "maximum_attempts": 2 }
+            },
+            "heartbeat_timeout_ms": 10_000
+          }
+        }
+      }))
+      .expect("publish config parses");
+    let publish = config.activities().publish();
+    assert_eq!(
+      publish.schedule().start_to_close_timeout_ms(),
+      Some(120_000)
+    );
+    assert_eq!(
+      publish.schedule().schedule_to_close_timeout_ms(),
+      Some(200_000)
+    );
+    assert_eq!(publish.schedule().retry().maximum_attempts(), Some(2));
+    assert_eq!(publish.heartbeat_timeout_ms(), Some(10_000));
+
+    let resolved = resolve_publish(
+      publish,
+      default_window(),
+      config.activities().default_retry(),
+    )
+    .expect("publish overrides are valid");
+    assert_eq!(resolved.start_to_close_timeout_ms, 120_000);
+    assert_eq!(resolved.heartbeat_timeout_ms, 10_000);
+    assert_eq!(resolved.retry.maximum_attempts, 2);
+
+    let omitted: AgentRuntimeConfig =
+      serde_json::from_value(serde_json::json!({
+        "activities": { "publish": {} }
+      }))
+      .expect("empty publish config parses");
+    assert_eq!(
+      omitted
+        .activities()
+        .publish()
+        .schedule()
+        .start_to_close_timeout_ms(),
+      None
+    );
+    assert_eq!(omitted.activities().publish().heartbeat_timeout_ms(), None);
+  }
+
+  #[test]
+  fn publish_coverage_uses_the_platform_stream_window() {
+    let publish = PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .start_to_close_timeout_ms(60_000)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields");
+    let window = RetryWindow::from_millis(60_000).expect("positive window");
+
+    let error = resolve_publish(&publish, window, &RetryConfig::default())
+      .expect_err("60 s does not cover 60 s plus the margin");
+
+    assert!(
+      error.to_string().contains(
+        "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms"
+      ),
+      "{error}"
+    );
+  }
+
+  #[test]
+  fn runtime_config_validation_uses_the_given_stream_window() {
+    let config = AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .publish(
+            PublishSettingsBuilder::default()
+              .schedule(
+                PublishScheduleBuilder::default()
+                  .start_to_close_timeout_ms(40_000)
+                  .build()
+                  .expect("no required fields"),
+              )
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields");
+
+    config
+      .validate(default_window())
+      .expect("40 s covers the default 30 s window");
+    let error = config
+      .validate(RetryWindow::from_millis(60_000).expect("positive window"))
+      .expect_err("40 s does not cover a 60 s window");
+    assert!(error.to_string().contains(
+      "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms"
+    ));
+  }
+
+  #[rstest]
+  #[case::publish_zero_start(
+    PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .start_to_close_timeout_ms(0)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms"
+  )]
+  #[case::publish_start_below_coverage(
+    PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .start_to_close_timeout_ms(32_000)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms"
+  )]
+  #[case::publish_total_below_start(
+    PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .start_to_close_timeout_ms(35_000)
+          .schedule_to_close_timeout_ms(34_000)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.schedule.schedule_to_close_timeout_ms"
+  )]
+  #[case::publish_zero_heartbeat(
+    PublishSettingsBuilder::default()
+      .heartbeat_timeout_ms(0)
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.heartbeat_timeout_ms"
+  )]
+  #[case::publish_heartbeat_not_below_start(
+    PublishSettingsBuilder::default()
+      .heartbeat_timeout_ms(35_000)
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.heartbeat_timeout_ms"
+  )]
+  #[case::publish_invalid_retry(
+    PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .retry(
+            RetryConfigBuilder::default()
+              .backoff_coefficient(0.5)
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields"),
+    "agent_runtime.activities.publish.schedule.retry.backoff_coefficient"
+  )]
+  fn invalid_publish_values_are_rejected(
+    #[case] publish: PublishSettings,
+    #[case] expected: &str,
+  ) {
+    let config = AgentRuntimeConfigBuilder::default()
+      .activities(
+        ActivitiesConfigBuilder::default()
+          .publish(publish)
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields");
+
+    invalid(&config, expected);
+  }
+  #[test]
+  fn llm_default_retry_uses_two_attempts() {
+    let resolved =
+      resolve_llm_retry(&RetryConfig::default(), &RetryConfig::default());
+
+    assert_eq!(resolved.maximum_attempts, 2);
+    assert_eq!(resolved.initial_interval_ms, 100);
+    assert_eq!(resolved.backoff_coefficient, 2.0);
+    assert_eq!(resolved.maximum_interval_ms, Some(10_000));
+  }
+
+  #[test]
+  fn llm_default_retry_inherits_explicit_platform_attempts() {
+    let platform = RetryConfigBuilder::default()
+      .maximum_attempts(7)
+      .build()
+      .expect("retry builds");
+    let resolved = resolve_llm_retry(&RetryConfig::default(), &platform);
+
+    assert_eq!(resolved.maximum_attempts, 7);
   }
 }

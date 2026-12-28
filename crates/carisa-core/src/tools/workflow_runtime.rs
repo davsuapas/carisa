@@ -425,6 +425,7 @@ enum PreparedCallAction {
     tool_name: String,
     version: Version,
     idempotency: Idempotency,
+    timeout: std::time::Duration,
     options: Box<ActivityOptions>,
   },
   WorkflowTool {
@@ -519,6 +520,9 @@ fn prepared_action(
         tool_name: tool_name.to_owned(),
         version: tool.version(),
         idempotency,
+        timeout: tool
+          .timeout()
+          .unwrap_or(super::policy::DEFAULT_TOOL_TIMEOUT),
         options: Box::new(super::activities::options::tool_activity_options(
           tool,
         )),
@@ -633,10 +637,12 @@ where
       tool_name,
       version,
       idempotency,
+      timeout,
       options,
     } => {
       let input =
-        ToolExecutionInput::new(call.call.clone(), tool_name.clone(), *version);
+        ToolExecutionInput::new(call.call.clone(), tool_name.clone(), *version)
+          .with_timeout(*timeout);
       match transport
         .execute_tool(input, options.as_ref().clone())
         .await
@@ -702,7 +708,9 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::tools::{ToolFailure, store::ToolResultStatus, workflow_tool};
+  use crate::tools::{
+    ToolContext, ToolFailure, store::ToolResultStatus, workflow_tool,
+  };
 
   fn call() -> ToolCallReference {
     ToolCallReference::new(
@@ -746,6 +754,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       args: SumArgs,
       decision: SumDecision,
     ) -> impl Future<Output = Result<SumDecision, ToolFailure<()>>> + Send {
@@ -789,6 +798,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       _args: SumArgs,
       decision: HugeDecision,
     ) -> impl Future<Output = Result<HugeDecision, ToolFailure<()>>> + Send
@@ -1042,7 +1052,7 @@ mod tool_loop_tests {
 
   use super::*;
   use crate::tools::{
-    Concurrency, ToolFailure,
+    Concurrency, ToolContext, ToolFailure,
     batch::BatchCall,
     catalog::{ToolSnapshot, snapshot_tool_for_loop_test},
     metadata::ToolKind,
@@ -1094,6 +1104,7 @@ mod tool_loop_tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       _args: WorkflowArgs,
       decision: WorkflowDecision,
     ) -> impl Future<Output = Result<WorkflowDecision, ToolFailure<()>>> + Send

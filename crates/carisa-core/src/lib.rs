@@ -19,14 +19,26 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
+//! use async_trait::async_trait;
 //! use carisa_core::agent::{Model, Provider, ProviderId};
 //! use carisa_core::memory::session::inmemory::InMemoryLogStorage;
+//! use carisa_core::stream::{Envelope, MessageSink, SendError};
 //! use carisa_core::{
 //!   AgentBuilder, AgentPlatformBuilder, AgentStatus, Worker, WorkerSetBuilder,
 //! };
 //! use temporalio_client::{Client, ClientOptions, ConnectionOptions, Url};
 //! use temporalio_sdk::Runtime;
 //! use tokio::sync::oneshot;
+//!
+//! struct PrintSink;
+//!
+//! #[async_trait]
+//! impl MessageSink for PrintSink {
+//!   async fn send(&self, envelope: &Envelope) -> Result<(), SendError> {
+//!     println!("{} {}", envelope.kind(), envelope.event_id());
+//!     Ok(())
+//!   }
+//! }
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,6 +69,7 @@
 //!     )])
 //!     .models([Model::new("llama3.2", "ollama")])
 //!     .agent(agent)
+//!     .message_sink(Arc::new(PrintSink))
 //!     .build()?;
 //!
 //!   let worker = Worker::builder().platform(&platform).build()?;
@@ -97,8 +110,10 @@
 //!
 //! The example uses Ollama's provider identity; the workflow calls the model,
 //! so an Ollama server must be running with the `llama3.2` model pulled. The
-//! in-memory log storage keeps the session history in the process. See
-//! [`agent`] for provider, model, and workflow configuration.
+//! in-memory log storage keeps the session history in the process. The
+//! platform registers `PrintSink` with `AgentPlatformBuilder::message_sink`;
+//! see [`stream`] for the sink and emitter guides and examples. See [`agent`]
+//! for provider, model, and workflow configuration.
 //!
 //! # Modules
 //!
@@ -114,6 +129,16 @@
 //!   policy, and declarations on platforms, agents, and skills.
 //! - [`identity`]: shared agent and session identifier aliases, plus ULID
 //!   generation for new sessions.
+//! - [`stream`]: transport-independent output channel contracts, envelope,
+//!   deterministic identity, retry budget, and heartbeat during waits.
+//!
+//! # Concepts and decisions
+//!
+//! Each owner module documents the concepts and decisions it is responsible
+//! for. The output channel's concepts, transport independence, source
+//! ownership, deterministic identity, effective window, heartbeat, and failure
+//! semantics live in [`stream`] and are the reference for changes to that
+//! module.
 //!
 //! The most used types are re-exported at the crate root.
 
@@ -124,13 +149,14 @@ pub mod agent;
 pub mod identity;
 pub mod memory;
 pub mod skill;
+pub mod stream;
 pub mod tools;
 
 pub use agent::{
   Agent, AgentBuilder, AgentModel, AgentModelBuilder, AgentPlatform,
   AgentPlatformBuilder, AgentResult, AgentRuntimeConfig,
   AgentRuntimeConfigBuilder, AgentStatus, FinalMessage, PlatformError,
-  UsageSummary, Worker, WorkerBuilder, WorkerError, WorkerSet,
+  PlatformStream, UsageSummary, Worker, WorkerBuilder, WorkerError, WorkerSet,
   WorkerSetBuilder,
 };
 pub use identity::{AgentId, SessionId, generate_id};

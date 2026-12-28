@@ -38,7 +38,12 @@
             stays crate-internal"
 )]
 
-use std::{fmt, pin::Pin, sync::Arc};
+use std::{
+  fmt,
+  pin::Pin,
+  sync::{Arc, Mutex},
+  time::Duration,
+};
 
 use async_trait::async_trait;
 use temporalio_sdk::{
@@ -47,18 +52,20 @@ use temporalio_sdk::{
 };
 
 use crate::memory::session::LogStorage;
+use crate::stream::StreamRuntime;
 use crate::tools::{
   ToolInfrastructureError,
   activities::{
-    ToolActivityError, ToolCallReference, ToolControl, ToolExecutionInput,
-    ToolFinalizationInput, ToolHeartbeat, ToolMaterializeInput,
-    ToolProjectionInput, ToolProjectionOutput, ToolStatusOutput,
+    ToolActivityContext, ToolActivityError, ToolCallReference, ToolControl,
+    ToolExecutionInput, ToolFinalizationInput, ToolHeartbeat,
+    ToolMaterializeInput, ToolProjectionInput, ToolProjectionOutput,
+    ToolStatusOutput,
     classification::{
       ToolClassificationInput, ToolClassificationOutput, ToolClassifier,
     },
     control_activity_options,
     executor::ToolExecutor,
-    finalization_activity_options,
+    finalization_activity_options, materialize_activity_options,
   },
   registry::ToolRegistry,
   workflow_runtime::{
@@ -71,6 +78,7 @@ use crate::tools::{
 pub struct ToolsActivities {
   storage: Arc<dyn LogStorage>,
   registry: Arc<ToolRegistry>,
+  runtime: StreamRuntime,
 }
 
 impl fmt::Debug for ToolsActivities {
@@ -86,8 +94,13 @@ impl ToolsActivities {
   pub(in crate::agent) fn new(
     storage: Arc<dyn LogStorage>,
     registry: Arc<ToolRegistry>,
+    runtime: StreamRuntime,
   ) -> Self {
-    Self { storage, registry }
+    Self {
+      storage,
+      registry,
+      runtime,
+    }
   }
 }
 
@@ -108,10 +121,15 @@ impl ToolsActivities {
   ) -> Result<ToolStatusOutput, ActivityError> {
     let attempt = ctx.info().attempt;
     let heartbeat: Arc<dyn ToolHeartbeat> =
-      Arc::new(ActivityHeartbeat { ctx: ctx.clone() });
-    let executor =
-      ToolExecutor::new(self.storage.as_ref(), self.registry.as_ref());
-    match executor.execute(&input, heartbeat).await {
+      Arc::new(ActivityHeartbeat::new(ctx.clone()));
+    let activity =
+      ToolActivityContext::new(heartbeat, attempt, ctx.info().deadline);
+    let executor = ToolExecutor::new(
+      self.storage.as_ref(),
+      self.registry.as_ref(),
+      self.runtime.clone(),
+    );
+    match executor.execute(&input, &activity).await {
       Ok(output) => Ok(output),
       Err(error) => {
         log_failure(
@@ -177,8 +195,11 @@ impl ToolsActivities {
     input: ToolFinalizationInput,
   ) -> Result<ToolStatusOutput, ActivityError> {
     let attempt = ctx.info().attempt;
-    let executor =
-      ToolExecutor::new(self.storage.as_ref(), self.registry.as_ref());
+    let executor = ToolExecutor::new(
+      self.storage.as_ref(),
+      self.registry.as_ref(),
+      self.runtime.clone(),
+    );
     match executor.finalize(&input).await {
       Ok(output) => Ok(output),
       Err(error) => {
@@ -201,8 +222,11 @@ impl ToolsActivities {
     input: ToolProjectionInput,
   ) -> Result<ToolProjectionOutput, ActivityError> {
     let attempt = ctx.info().attempt;
-    let control =
-      ToolControl::new(self.storage.as_ref(), self.registry.as_ref());
+    let control = ToolControl::new(
+      self.storage.as_ref(),
+      self.registry.as_ref(),
+      self.runtime.clone(),
+    );
     match control.read_projection(&input).await {
       Ok(output) => Ok(output),
       Err(error) => {
@@ -231,9 +255,16 @@ impl ToolsActivities {
     input: ToolMaterializeInput,
   ) -> Result<ToolStatusOutput, ActivityError> {
     let attempt = ctx.info().attempt;
-    let control =
-      ToolControl::new(self.storage.as_ref(), self.registry.as_ref());
-    match control.materialize(&input).await {
+    let heartbeat: Arc<dyn ToolHeartbeat> =
+      Arc::new(ActivityHeartbeat::new(ctx.clone()));
+    let activity =
+      ToolActivityContext::new(heartbeat, attempt, ctx.info().deadline);
+    let control = ToolControl::new(
+      self.storage.as_ref(),
+      self.registry.as_ref(),
+      self.runtime.clone(),
+    );
+    match control.materialize(&input, &activity).await {
       Ok(output) => Ok(output),
       Err(error) => {
         log_failure(
@@ -250,18 +281,52 @@ impl ToolsActivities {
 }
 
 /// Heartbeat adapter connecting the authoring context to Temporal.
+///
+/// The adapter coalesces empty heartbeats at the derived
+/// `heartbeat_timeout / 2` interval across the runtime execution loop and the
+/// emitter retry loop, so duplicate loops running in the same future do not
+/// record more than one heartbeat per interval.
 struct ActivityHeartbeat {
   ctx: ActivityContext,
+  last_beat: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl ActivityHeartbeat {
+  const fn new(ctx: ActivityContext) -> Self {
+    Self {
+      ctx,
+      last_beat: Mutex::new(None),
+    }
+  }
 }
 
 #[async_trait]
 impl ToolHeartbeat for ActivityHeartbeat {
   async fn beat(&self) -> Result<(), ToolInfrastructureError> {
+    if let Some(timeout) = self.heartbeat_timeout() {
+      let interval = timeout.checked_div(2).unwrap_or(Duration::ZERO);
+      if !interval.is_zero() {
+        let mut last = self
+          .last_beat
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = *last
+          && last.elapsed() < interval
+        {
+          return Ok(());
+        }
+        *last = Some(tokio::time::Instant::now());
+      }
+    }
     self
       .ctx
       .record_heartbeat(())
       .await
       .map_err(|error| ToolInfrastructureError::new(error.to_string()))
+  }
+
+  fn heartbeat_timeout(&self) -> Option<Duration> {
+    self.ctx.info().heartbeat_timeout
   }
 }
 
@@ -348,7 +413,7 @@ impl<W> WorkflowControlTransport for TemporalWorkflowControl<'_, W> {
         .execute_activity(
           ToolsActivities::materialize_tool,
           input,
-          control_activity_options(),
+          materialize_activity_options(),
         )
         .await
         .map_err(Into::into)

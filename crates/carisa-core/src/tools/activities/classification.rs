@@ -258,8 +258,8 @@ impl<'a> ToolClassifier<'a> {
       return ClassifiedConcurrency::ClassificationFailed;
     }
 
-    let Some(stored) = stored_calls
-      .and_then(|calls| calls.get(request.call_id()))
+    let Some(stored) =
+      stored_calls.and_then(|calls| calls.get(request.call_id()))
     else {
       return ClassifiedConcurrency::ClassificationFailed;
     };
@@ -418,6 +418,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       _args: WorkflowArgs,
       decision: WorkflowDecision,
     ) -> impl Future<Output = Result<WorkflowDecision, ToolFailure<Error>>> + Send

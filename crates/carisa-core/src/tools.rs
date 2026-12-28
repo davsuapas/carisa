@@ -45,8 +45,10 @@
 //! - Set property defaults with `.tool_config(ToolConfig::default()...)`.
 //!   Each level overrides only the properties it declares, so an unset
 //!   property keeps falling through the cascade tool → agent → platform →
-//!   default. The defaults are `timeout = "5s"`, `max_output = "8KiB"`, and
-//!   `retries = 3`.
+//!   default. The defaults are `timeout = "5s"`, `retries = 3`,
+//!   `total_timeout = timeout × attempts`, `heartbeat = min(30 s, 80 % of
+//!   timeout)`, and `max_output = "8KiB"`. Resolved tools validate
+//!   `0 < heartbeat < timeout` and `total_timeout >= timeout`.
 //! - Choose the failure policy with `.tool_failure_policy(...)`. It is a
 //!   single choice, not a property cascade: an agent without a policy inherits
 //!   the platform policy, an agent that declares one replaces the platform
@@ -149,8 +151,17 @@
 //! complete result and returns it to the model. `ToolFailure::Infrastructure`
 //! (including a failed `ctx.heartbeat()`) propagates to Temporal so the call
 //! is retried according to the tool policy and, when exhausted, finalized as
-//! a brief error result. `ToolContext` exposes only the idempotency key and
-//! the heartbeat; the author never names Temporal or Rig types.
+//! a brief error result. `ToolContext` exposes the idempotency key, the
+//! heartbeat, and an [`Emitter`](crate::stream::Emitter) bound to the call
+//! via `ctx.emitter()`. The emitter fixes the call source, position,
+//! attempt, deadline, and configured heartbeat and provides complete and
+//! chunked emission; see the emitter guide on
+//! [`Emitter`](crate::stream::Emitter) for configuration, effective window,
+//! identifiers, and errors. The runtime emits heartbeats while the tool runs
+//! and while the emitter waits or retries, in the same future. An emission
+//! error the tool returns as `ToolFailure::Semantic` is stored as a semantic
+//! result; the runtime never converts infrastructure and semantic failures
+//! into each other. The author never names Temporal or Rig types.
 //!
 //! # Metadata values
 //!
@@ -171,11 +182,13 @@
 //! - **Idempotency**: `"natural"`, `"key"`, or `"none"`.
 //! - **Concurrency**: `safe`, `unsafe`, or a function path.
 //!
-//! `timeout`, `max_output`, and `retries` may be omitted; omitted metadata is
-//! unset, not zero, so the platform resolves it property by property through
-//! tool → agent → platform → default (`5s`, `8KiB`, `3`). `total_timeout`
-//! (all attempts together) and `heartbeat` exist only on activity tools and
-//! only at tool level. Any computed metadata names a function path instead of
+//! `timeout`, `total_timeout`, `heartbeat`, `max_output`, and `retries` may be
+//! omitted; omitted metadata is unset, not zero, so the platform resolves it
+//! property by property through tool → agent → platform → default (`5s`,
+//! `timeout × attempts`, `min(30 s, 80 % timeout)`, `8KiB`, `3`). The same
+//! properties can be set on `ToolConfig` at agent or platform level;
+//! `total_timeout` and `heartbeat` remain activity-only properties. Any
+//! computed metadata names a function path instead of
 //! a literal. The concurrency classifier is the main case and runs per call in
 //! the worker with the typed arguments; a dynamic metadata function that does
 //! not depend on the call is evaluated once while the platform is built and
@@ -192,9 +205,15 @@
 //! A workflow tool separates a deterministic decision from materialization.
 //! The declared view type selects the bounded projection the decision may
 //! read; the decision is a small typed value; materialization receives the
-//! full arguments and decision and returns the complete output for storage.
-//! The workflow never receives arguments or results, only the bounded view and
-//! the small decision.
+//! full arguments, the decision, and a `ToolContext`, and returns the complete
+//! output for storage. `decide` is pure and cannot emit; materialization can
+//! emit complete or chunked messages through `ctx.emitter()`, bound to the
+//! call source and heartbeat context. An emission error returned as
+//! `ToolFailure::Semantic` is a model-visible result, not an infrastructure
+//! retry; see the emitter guide on
+//! [`Emitter`](crate::stream::Emitter) for configuration, effective window,
+//! identifiers, and error handling. The workflow never receives arguments or
+//! results, only the bounded view and the small decision.
 //!
 //! Materialization runs in an activity whose only write is the stored result.
 //! It must not perform a non-idempotent external effect: if a tool needs such
@@ -205,7 +224,7 @@
 //!
 //! ```rust
 //! use carisa_core::tools::{
-//!   JsonSchema, ToolFailure, WorkflowTool, workflow_tool,
+//!   JsonSchema, ToolContext, ToolFailure, WorkflowTool, workflow_tool,
 //! };
 //! use serde::{Deserialize, Serialize};
 //!
@@ -266,6 +285,7 @@
 //!
 //!   async fn materialize(
 //!     &self,
+//!     _ctx: &ToolContext,
 //!     args: InvoiceArgs,
 //!     _decision: InvoiceDecision,
 //!   ) -> Result<InvoiceReport, ToolFailure<InvoiceError>> {
@@ -307,6 +327,7 @@
 //!
 //!   fn materialize(
 //!     &self,
+//!     _ctx: &ToolContext,
 //!     _args: InvoiceArgs,
 //!     decision: InvoiceDecision,
 //!   ) -> impl Future<Output = Result<bool, ToolFailure<InvoiceError>>> + Send
@@ -536,6 +557,7 @@
 //!
 //!   async fn materialize(
 //!     &self,
+//!     _ctx: &ToolContext,
 //!     args: InvoiceArgs,
 //!     decision: InvoiceDecision,
 //!   ) -> Result<InvoiceReport, ToolFailure<InvoiceError>> {

@@ -277,6 +277,7 @@ trait ToolImplementation: Send + Sync {
   async fn materialize(
     &self,
     _schema: &Value,
+    _context: &ToolContext,
     _args: &Value,
     _decision: &Value,
   ) -> Result<ToolInvocationOutcome, InvocationError> {
@@ -362,6 +363,7 @@ impl<T: WorkflowTool> ToolImplementation for WorkflowInstance<T> {
   async fn materialize(
     &self,
     schema: &Value,
+    context: &ToolContext,
     args: &Value,
     decision: &Value,
   ) -> Result<ToolInvocationOutcome, InvocationError> {
@@ -369,7 +371,7 @@ impl<T: WorkflowTool> ToolImplementation for WorkflowInstance<T> {
       .map_err(InvocationError::Argument)?;
     let decision = serde_json::from_value::<T::Decision>(decision.clone())
       .map_err(|error| InvocationError::Decision(error.to_string()))?;
-    match self.tool.materialize(args, decision).await {
+    match self.tool.materialize(context, args, decision).await {
       Ok(output) => serde_json::to_string(&output)
         .map(ToolInvocationOutcome::Success)
         .map_err(|error| InvocationError::Serialization(error.to_string())),
@@ -483,12 +485,13 @@ impl RegisteredTool {
   /// Materializes a workflow tool result through the registered instance.
   pub(crate) async fn materialize(
     &self,
+    context: &ToolContext,
     args: &Value,
     decision: &Value,
   ) -> Result<ToolInvocationOutcome, InvocationError> {
     self
       .implementation
-      .materialize(self.definition.parameters(), args, decision)
+      .materialize(self.definition.parameters(), context, args, decision)
       .await
   }
 }
@@ -780,6 +783,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       args: InvoiceArgs,
       _decision: InvoiceDecision,
     ) -> impl Future<Output = Result<InvoiceReport, ToolFailure<InvoiceError>>> + Send

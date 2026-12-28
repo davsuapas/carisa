@@ -7,13 +7,19 @@
 //!
 //! # Streaming and heartbeats
 //!
-//! The model streams its reply. Text and reasoning fragments go to a
-//! [`ChunkSink`]; production uses a no-op sink, while tests may use
-//! [`MemorySink`] to inspect fragments. The stream loop records a Temporal
-//! heartbeat at most every half of the activity heartbeat timeout, starting
-//! with the first item, so a stalled provider is detected while the stream is
-//! open. This is a cheap local guard: the SDK already throttles heartbeats to
-//! `heartbeat_timeout * 0.8`, so it is not the only limit.
+//! The model streams its reply. Text and reasoning fragments go to two
+//! independent channel streams (`llm.text` and `llm.reasoning`) through an
+//! [`Emitter`] bound to the deterministic message identity and activity
+//! context. Each stream opens on its first non-empty fragment, sends `Start`
+//! and the `Delta` before reading the next fragment from rig, and closes with
+//! `End` only after the response is valid. A failed chunk blocks more content
+//! and best-effort `Error` closes open streams; an unconfirmed chunk or `End`
+//! leaves the message unstored and returns a retryable failure so Temporal
+//! retries the activity with a higher attempt and the same stream identity.
+//! Retries and backoffs run with coalesced empty heartbeats in the same future
+//! as the send, and a heartbeat failure remains an infrastructure failure.
+//! See the emitter guide on [`Emitter`] for the effective window, heartbeat
+//! behavior, deterministic identifiers, and error handling.
 //!
 //! # Tools and turn classification
 //!
@@ -57,7 +63,7 @@
 use std::{
   collections::{HashMap, HashSet},
   fmt,
-  sync::Arc,
+  sync::{Arc, Mutex},
   time::{Duration, Instant},
 };
 
@@ -86,75 +92,18 @@ use crate::{
   memory::session::{
     AppendOutcome, Etiqueta, LogError, LogMessage, LogStorage,
   },
+  stream::{
+    EmitError, Emitter, Source, StartedStream, StreamOptions, StreamRuntime,
+    emitter::EmissionContext,
+    identity::Position,
+    retry::{HeartbeatConfig, SystemClock},
+  },
   tools::{
     catalog::ToolSnapshot,
     registry::{RegistryError, ToolRegistry},
     store::{self, StoreError},
   },
 };
-
-/// Destination of streamed text and reasoning fragments.
-///
-/// The sink is synchronous and cheap: the stream loop must not await while
-/// forwarding a fragment.
-pub(super) trait ChunkSink: Send {
-  /// Receives an answer fragment.
-  fn text(&mut self, chunk: &str);
-
-  /// Receives a reasoning fragment.
-  fn reasoning(&mut self, chunk: &str);
-}
-
-/// Accumulating sink used until a transport forwards fragments.
-///
-/// It intentionally exposes no public accessor: the completion response is
-/// the source of truth for the stored message, so the accumulated text is
-/// only inspected by tests today.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(super) struct MemorySink {
-  text: String,
-  reasoning: String,
-}
-
-#[cfg(test)]
-impl MemorySink {
-  /// Creates an empty accumulator.
-  pub(super) const fn new() -> Self {
-    Self {
-      text: String::new(),
-      reasoning: String::new(),
-    }
-  }
-
-  /// Returns the accumulated answer text.
-  #[cfg(test)]
-  pub(super) fn text(&self) -> &str {
-    &self.text
-  }
-
-  /// Returns the accumulated reasoning text.
-  #[cfg(test)]
-  pub(super) fn reasoning(&self) -> &str {
-    &self.reasoning
-  }
-}
-
-#[cfg(test)]
-impl ChunkSink for MemorySink {
-  fn text(&mut self, chunk: &str) {
-    self.text.push_str(chunk);
-  }
-  fn reasoning(&mut self, chunk: &str) {
-    self.reasoning.push_str(chunk);
-  }
-}
-
-impl ChunkSink for () {
-  fn text(&mut self, _chunk: &str) {}
-
-  fn reasoning(&mut self, _chunk: &str) {}
-}
 
 /// Heartbeat boundary, abstracted so tests can run without an activity
 /// context.
@@ -165,13 +114,39 @@ pub(super) trait Heartbeat: Send + Sync {
 }
 
 /// Activity-context heartbeat used by the worker.
+///
+/// Heartbeats are coalesced at the derived `heartbeat_timeout / 2` interval so
+/// the provider loop and the emitter retry loop never record more than one
+/// empty heartbeat per interval.
 pub(super) struct ActivityHeartbeat {
   ctx: ActivityContext,
+  last_beat: Mutex<Option<tokio::time::Instant>>,
 }
 
-#[async_trait]
-impl Heartbeat for ActivityHeartbeat {
-  async fn beat(&self) -> Result<(), String> {
+impl ActivityHeartbeat {
+  const fn new(ctx: ActivityContext) -> Self {
+    Self {
+      ctx,
+      last_beat: Mutex::new(None),
+    }
+  }
+
+  async fn record(&self) -> Result<(), String> {
+    if let Some(timeout) = self.ctx.info().heartbeat_timeout {
+      let interval = timeout.checked_div(2).unwrap_or(Duration::ZERO);
+      if !interval.is_zero() {
+        let mut last = self
+          .last_beat
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = *last
+          && last.elapsed() < interval
+        {
+          return Ok(());
+        }
+        *last = Some(tokio::time::Instant::now());
+      }
+    }
     self
       .ctx
       .record_heartbeat(())
@@ -180,11 +155,36 @@ impl Heartbeat for ActivityHeartbeat {
   }
 }
 
+#[async_trait]
+impl Heartbeat for ActivityHeartbeat {
+  async fn beat(&self) -> Result<(), String> {
+    self.record().await
+  }
+}
+
+#[async_trait]
+impl crate::stream::retry::Heartbeat for ActivityHeartbeat {
+  async fn beat(&self) -> Result<(), String> {
+    self.record().await
+  }
+}
+
+/// Coerces a concrete heartbeat handle into the stream heartbeat trait.
+fn as_channel_heartbeat(
+  heartbeat: &Arc<ActivityHeartbeat>,
+) -> Arc<dyn crate::stream::retry::Heartbeat> {
+  let cloned: Arc<ActivityHeartbeat> = Arc::clone(heartbeat);
+  let shared: Arc<dyn crate::stream::retry::Heartbeat> = cloned;
+  shared
+}
+
 /// Activities that call a completion model.
 pub struct LlmActivities {
   storage: Arc<dyn LogStorage>,
   runtimes: Arc<HashMap<AgentId, Arc<AgentRuntime>>>,
   registry: Arc<ToolRegistry>,
+  runtime: StreamRuntime,
+  start_to_close: Duration,
 }
 
 impl fmt::Debug for LlmActivities {
@@ -199,11 +199,15 @@ impl LlmActivities {
     storage: Arc<dyn LogStorage>,
     runtimes: Arc<HashMap<AgentId, Arc<AgentRuntime>>>,
     registry: Arc<ToolRegistry>,
+    runtime: StreamRuntime,
+    start_to_close: Duration,
   ) -> Self {
     Self {
       storage,
       runtimes,
       registry,
+      runtime,
+      start_to_close,
     }
   }
 
@@ -226,7 +230,7 @@ impl LlmActivities {
     &self,
     input: &LlmTurnInput,
     attempt: u32,
-    sink: &mut impl ChunkSink,
+    emitter: &Emitter,
     heartbeat: &impl Heartbeat,
     interval: Duration,
   ) -> Result<LlmTurnOutput, LlmFailure> {
@@ -274,32 +278,9 @@ impl LlmActivities {
     );
 
     let started = Instant::now();
-    let mut stream = runtime.stream_llm(history, definitions)?;
-    let mut last_heartbeat: Option<Instant> = None;
-
-    while let Some(item) = stream.next().await {
-      match item {
-        Ok(Item::Event(StreamEvent::Text { text, .. })) => {
-          sink.text(&text);
-        }
-        Ok(Item::Event(StreamEvent::Reasoning { text, .. })) => {
-          sink.reasoning(&text);
-        }
-        Ok(_) => {}
-        // A failed reply is reported as-is, without folding it or writing a
-        // partial message.
-        Err(error) => return Err(LlmFailure::Provider(error)),
-      }
-      if last_heartbeat.is_none_or(|last| last.elapsed() >= interval) {
-        heartbeat
-          .beat()
-          .await
-          .map_err(|message| LlmFailure::Heartbeat { message })?;
-        last_heartbeat = Some(Instant::now());
-      }
-    }
-
-    let response = stream.finish().await?;
+    let stream = runtime.stream_llm(history, definitions)?;
+    let response =
+      pump_response(stream, input, emitter, heartbeat, interval).await?;
 
     self.finish_turn(input, attempt, started, &response).await
   }
@@ -417,6 +398,181 @@ impl LlmActivities {
 
     Ok(output)
   }
+}
+
+/// Open channel streams of one completion attempt.
+#[derive(Default)]
+struct ActiveStreams {
+  text: Option<StartedStream>,
+  reasoning: Option<StartedStream>,
+}
+
+impl ActiveStreams {
+  /// Emits one text fragment, opening its stream on first content.
+  async fn text(
+    &mut self,
+    emitter: &Emitter,
+    message_id: &str,
+    fragment: &str,
+  ) -> Result<(), EmitError> {
+    emit_fragment(emitter, &mut self.text, "llm.text", message_id, fragment)
+      .await
+  }
+
+  /// Emits one reasoning fragment, opening its stream on first content.
+  async fn reasoning(
+    &mut self,
+    emitter: &Emitter,
+    message_id: &str,
+    fragment: &str,
+  ) -> Result<(), EmitError> {
+    emit_fragment(
+      emitter,
+      &mut self.reasoning,
+      "llm.reasoning",
+      message_id,
+      fragment,
+    )
+    .await
+  }
+
+  /// Attempts a best-effort `Error` close on every open stream.
+  async fn fail_all(&mut self, description: &str) {
+    if let Some(stream) = self.text.take() {
+      drop(stream.fail(description).await);
+    }
+    if let Some(stream) = self.reasoning.take() {
+      drop(stream.fail(description).await);
+    }
+  }
+
+  /// Closes every open stream with `End` after the response is validated.
+  async fn finish_all(&mut self) -> Result<(), EmitError> {
+    if let Some(stream) = self.text.as_mut() {
+      stream.finish_mut().await?;
+    }
+    if let Some(stream) = self.reasoning.as_mut() {
+      stream.finish_mut().await?;
+    }
+    self.text.take();
+    self.reasoning.take();
+    Ok(())
+  }
+}
+
+/// Reads the provider stream, emits fragments, and closes streams on success.
+#[expect(
+  clippy::result_large_err,
+  reason = "the failure mirrors rig's ProviderError and is converted into a \
+            Temporal failure at the activity boundary"
+)]
+async fn pump_response<H>(
+  mut stream: rig_core::streaming::Streamed<rig_core::operation::Completion>,
+  input: &LlmTurnInput,
+  emitter: &Emitter,
+  heartbeat: &H,
+  interval: Duration,
+) -> Result<CompletionResponse, LlmFailure>
+where
+  H: Heartbeat,
+{
+  let mut last_heartbeat: Option<Instant> = None;
+  let mut streams = ActiveStreams::default();
+  loop {
+    let Some(item) = stream.next().await else {
+      break;
+    };
+    match item {
+      Ok(Item::Event(StreamEvent::Text { text, .. })) if !text.is_empty() => {
+        if let Err(error) =
+          streams.text(emitter, input.message_id(), &text).await
+        {
+          streams.fail_all("emission failed").await;
+          return Err(error.into());
+        }
+      }
+      Ok(Item::Event(StreamEvent::Reasoning { text, .. }))
+        if !text.is_empty() =>
+      {
+        if let Err(error) =
+          streams.reasoning(emitter, input.message_id(), &text).await
+        {
+          streams.fail_all("emission failed").await;
+          return Err(error.into());
+        }
+      }
+      Ok(_) => {}
+      // A failed reply is reported as-is, without folding it or writing a
+      // partial message.
+      Err(error) => {
+        streams.fail_all("provider stream failed").await;
+        return Err(LlmFailure::Provider(error));
+      }
+    }
+    if last_heartbeat.is_none_or(|last| last.elapsed() >= interval) {
+      heartbeat
+        .beat()
+        .await
+        .map_err(|message| LlmFailure::Heartbeat { message })?;
+      last_heartbeat = Some(Instant::now());
+    }
+  }
+
+  let response = match stream.finish().await {
+    Ok(response) => response,
+    Err(error) => {
+      streams.fail_all("provider stream failed").await;
+      return Err(LlmFailure::Provider(error));
+    }
+  };
+  if let Err(failure) = validate_response(&response) {
+    streams.fail_all("response rejected").await;
+    return Err(failure);
+  }
+  if let Err(error) = streams.finish_all().await {
+    streams.fail_all("stream close failed").await;
+    return Err(error.into());
+  }
+  Ok(response)
+}
+
+/// Emits one fragment, opening its stream on the first content.
+async fn emit_fragment(
+  emitter: &Emitter,
+  slot: &mut Option<StartedStream>,
+  kind: &str,
+  message_id: &str,
+  text: &str,
+) -> Result<(), EmitError> {
+  if slot.is_none() {
+    *slot = Some(
+      emitter
+        .stream(kind, Some(message_id), StreamOptions::new())
+        .start()
+        .await?,
+    );
+  }
+  match slot.as_mut() {
+    Some(stream) => stream.delta(text).await,
+    None => Ok(()),
+  }
+}
+
+/// Validates a folded response before closing the streams with `End`.
+#[expect(
+  clippy::result_large_err,
+  reason = "the failure mirrors rig's ProviderError and is converted into a \
+            Temporal failure at the activity boundary"
+)]
+fn validate_response(response: &CompletionResponse) -> Result<(), LlmFailure> {
+  classify_response(response)
+    .map(|_| ())
+    .map_err(|failure| match failure {
+      TurnFailure::DuplicateCallIds => LlmFailure::DuplicateCallIds,
+      other @ TurnFailure::Failed { .. } => LlmFailure::ContentRejected {
+        reason: other.to_string(),
+      },
+    })
 }
 
 /// Reconstructs an LLM activity result from its persisted message.
@@ -556,6 +712,11 @@ impl LlmActivities {
   /// and a non-retryable one when the agent is not registered, the turn is
   /// rejected, or a stored message has no recoverable result metadata.
   #[activity]
+  #[expect(
+    clippy::significant_drop_tightening,
+    reason = "the heartbeat Arc is shared with the emitter and stays alive \
+              for the whole awaited turn"
+  )]
   pub async fn call_llm(
     self: Arc<Self>,
     ctx: ActivityContext,
@@ -568,11 +729,26 @@ impl LlmActivities {
       .map_or(Duration::ZERO, |timeout| {
         timeout.checked_div(2).unwrap_or_default()
       });
-    let mut sink = ();
-    let heartbeat = ActivityHeartbeat { ctx };
+    let heartbeat = Arc::new(ActivityHeartbeat::new(ctx.clone()));
+    let channel_heartbeat = as_channel_heartbeat(&heartbeat);
+    let heartbeat_timeout = ctx.info().heartbeat_timeout;
+    let emitter = self.runtime.emitter(EmissionContext {
+      source: Source::new(input.agent_id(), input.session_id()),
+      position: Position::Activity {
+        message_id: input.message_id().to_owned(),
+        call_id: None,
+      },
+      activity_attempt: attempt,
+      clock: Arc::new(SystemClock),
+      deadline: activity_deadline(ctx.info().deadline, self.start_to_close),
+      start_to_close: self.start_to_close,
+      heartbeat: heartbeat_timeout
+        .filter(|timeout| !timeout.is_zero())
+        .map(move |timeout| HeartbeatConfig::new(timeout, channel_heartbeat)),
+    });
 
     match self
-      .call_llm_inner(&input, attempt, &mut sink, &heartbeat, interval)
+      .call_llm_inner(&input, attempt, &emitter, heartbeat.as_ref(), interval)
       .await
     {
       Ok(output) => Ok(output),
@@ -582,6 +758,29 @@ impl LlmActivities {
       }
     }
   }
+}
+
+/// Converts the Temporal deadline to the monotonic clock used by emitters.
+fn activity_deadline(
+  deadline: Option<std::time::SystemTime>,
+  start_to_close: Duration,
+) -> tokio::time::Instant {
+  let now = tokio::time::Instant::now();
+  deadline.map_or_else(
+    || {
+      now
+        .checked_add(start_to_close)
+        .unwrap_or_else(tokio::time::Instant::now)
+    },
+    |deadline| {
+      let remaining = deadline
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+      now
+        .checked_add(remaining)
+        .unwrap_or_else(tokio::time::Instant::now)
+    },
+  )
 }
 
 /// Traces a failed turn with correlation metadata and its stable code only.
@@ -627,6 +826,9 @@ enum LlmFailure {
     /// Backend explanation.
     message: String,
   },
+  /// The channel did not confirm a fragment or stream close.
+  #[error("message emission failed: {0}")]
+  Emission(EmitError),
   /// The message was appended but could not be read back from active storage.
   #[error("stored completion message `{message_id}` is not visible")]
   StoredMessageMissing {
@@ -668,6 +870,15 @@ impl From<String> for LlmFailure {
   }
 }
 
+impl From<EmitError> for LlmFailure {
+  fn from(error: EmitError) -> Self {
+    match error {
+      EmitError::Heartbeat { message } => Self::Heartbeat { message },
+      other => Self::Emission(other),
+    }
+  }
+}
+
 impl LlmFailure {
   /// Whether a retry can plausibly succeed.
   ///
@@ -684,7 +895,9 @@ impl LlmFailure {
       | Self::AppendOutcomeMismatch { .. }
       | Self::ToolRegistry(_) => false,
       Self::Provider(error) => error.is_retryable(),
-      Self::Heartbeat { .. } | Self::StoredMessageMissing { .. } => true,
+      Self::Heartbeat { .. }
+      | Self::Emission(_)
+      | Self::StoredMessageMissing { .. } => true,
       Self::Storage(error) => !matches!(
         error,
         LogError::Json { .. }
@@ -717,6 +930,7 @@ impl LlmFailure {
       Self::ContentRejected { .. } => "turn_rejected",
       Self::DuplicateCallIds => "duplicate_call_id",
       Self::Heartbeat { .. } => "heartbeat_failed",
+      Self::Emission(_) => "emission_unconfirmed",
       Self::StoredMessageMissing { .. } => "stored_message_missing",
       Self::AppendOutcomeMismatch { .. } => "append_outcome_mismatch",
       Self::StoredOutputMissing { .. } => "stored_output_missing",
@@ -771,6 +985,10 @@ mod tests {
     memory::session::{
       LogRecord, StoredLogMessage, inmemory::InMemoryLogStorage,
     },
+    stream::{
+      Attempt, EmitCause, Phase, RetryPolicy, RetryWindow,
+      test_support::{CountingHeartbeat as ChannelHeartbeat, Reply, TestSink},
+    },
     tools::{
       ActivityTool, ToolContext, ToolFailure, activity_tool,
       catalog::ToolCatalog, registry::activity_pending,
@@ -819,7 +1037,13 @@ mod tests {
     let runtimes =
       HashMap::from([("agent".to_owned(), runtime("agent", model))]);
 
-    LlmActivities::new(storage, Arc::new(runtimes), Arc::new(registry))
+    LlmActivities::new(
+      storage,
+      Arc::new(runtimes),
+      Arc::new(registry),
+      StreamRuntime::test_runtime(),
+      Duration::from_secs(600),
+    )
   }
 
   #[derive(Debug, Deserialize, JsonSchema)]
@@ -1019,6 +1243,70 @@ mod tests {
     )
   }
 
+  fn test_emitter() -> (Emitter, crate::stream::test_support::TestSink) {
+    let sink = crate::stream::test_support::TestSink::confirming();
+    let context = EmissionContext {
+      source: Source::new("agent", "session"),
+      position: Position::Activity {
+        message_id: "01JGFJJZ00AAAAAAAAAAAAAAAA".to_owned(),
+        call_id: None,
+      },
+      activity_attempt: 1,
+      clock: Arc::new(SystemClock),
+      deadline: tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(600))
+        .expect("deadline fits"),
+      start_to_close: Duration::from_secs(600),
+      heartbeat: None,
+    };
+    let emitter = Emitter::new(
+      Arc::new(sink.clone()),
+      crate::stream::RetryPolicy::default(),
+      context,
+    );
+    (emitter, sink)
+  }
+
+  fn short_policy() -> RetryPolicy {
+    RetryPolicy::new(
+      RetryWindow::from_millis(100).expect("positive window"),
+      Duration::from_millis(100),
+      1.0,
+      Duration::from_millis(100),
+    )
+    .expect("valid policy")
+  }
+
+  fn emitter_with(
+    sink: TestSink,
+    policy: RetryPolicy,
+    attempt: u32,
+    deadline: tokio::time::Instant,
+    start_to_close: Duration,
+    heartbeat: Option<(Duration, Arc<dyn crate::stream::retry::Heartbeat>)>,
+  ) -> Emitter {
+    let context = EmissionContext {
+      source: Source::new("agent", "session"),
+      position: Position::Activity {
+        message_id: "01JGFJJZ00AAAAAAAAAAAAAAAA".to_owned(),
+        call_id: None,
+      },
+      activity_attempt: attempt,
+      clock: Arc::new(SystemClock),
+      deadline,
+      start_to_close,
+      heartbeat: heartbeat
+        .map(|(timeout, heartbeat)| HeartbeatConfig::new(timeout, heartbeat)),
+    };
+    Emitter::new(Arc::new(sink), policy, context)
+  }
+
+  fn default_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+      .checked_add(Duration::from_secs(600))
+      .expect("deadline fits")
+  }
+
   fn text_turn() -> Vec<MockStreamEvent> {
     vec![
       MockStreamEvent::reasoning_delta("thinking"),
@@ -1088,18 +1376,68 @@ mod tests {
       miss_first_lookup: false,
     });
     let activities = activities_with_storage(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     let output = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the turn succeeds");
 
     // Assert
-    assert_eq!(sink.text(), "hello world");
-    assert_eq!(sink.reasoning(), "thinking");
+    let source = Source::new("agent", "session");
+    let position = crate::stream::identity::Position::Activity {
+      message_id: input().message_id().to_owned(),
+      call_id: None,
+    };
+    let text_id = crate::stream::identity::positioned_stream_id(
+      &source,
+      &position,
+      "llm.text",
+      Some(input().message_id()),
+    );
+    let reasoning_id = crate::stream::identity::positioned_stream_id(
+      &source,
+      &position,
+      "llm.reasoning",
+      Some(input().message_id()),
+    );
+    let text_stream = sink.stream(&text_id).expect("text stream arrives");
+    let text: String = text_stream
+      .deltas()
+      .iter()
+      .filter_map(serde_json::Value::as_str)
+      .collect();
+    let reasoning_stream = sink
+      .stream(&reasoning_id)
+      .expect("reasoning stream arrives");
+    let reasoning: String = reasoning_stream
+      .deltas()
+      .iter()
+      .filter_map(serde_json::Value::as_str)
+      .collect();
+    assert_eq!(text, "hello world");
+    assert_eq!(reasoning, "thinking");
+    assert!(text_stream.is_completed());
+    assert!(reasoning_stream.is_completed());
+    assert_eq!(
+      text_stream.phases(),
+      vec![Phase::Start, Phase::Delta, Phase::Delta, Phase::End]
+    );
+    assert_eq!(text_stream.indexes(), vec![0, 1, 2, 3]);
+    assert_eq!(
+      reasoning_stream.phases(),
+      vec![Phase::Start, Phase::Delta, Phase::End]
+    );
+    assert_eq!(reasoning_stream.indexes(), vec![0, 1, 2]);
+    assert!(
+      text_stream
+        .chunks()
+        .iter()
+        .filter_map(|envelope| envelope.chunk())
+        .all(|chunk| chunk.attempt() == Attempt::new(1, 0))
+    );
     assert_eq!(output.message_id.as_deref(), Some(input().message_id()));
     assert_eq!(output.usage.input_tokens, Some(4));
     let serialized = serde_json::to_value(&output).expect("output serializes");
@@ -1150,11 +1488,11 @@ mod tests {
       miss_first_lookup: true,
     });
     let activities = activities_with_storage(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let output = activities
-      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the duplicate append recovers the winning output");
 
@@ -1193,11 +1531,11 @@ mod tests {
       .await
       .expect("previous attempt stored the message");
     let activities = activities(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let output = activities
-      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the old stored output is still recoverable");
 
@@ -1214,12 +1552,12 @@ mod tests {
       MockStreamEvent::error("boom"),
     ]]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     let result = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await;
 
     // Assert
@@ -1232,12 +1570,12 @@ mod tests {
     // Arrange
     let model = stream_model([text_turn()]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the turn succeeds");
 
@@ -1250,7 +1588,7 @@ mod tests {
     // Arrange
     let model = stream_model([text_turn()]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act: a long interval lets only the first item beat.
@@ -1258,7 +1596,7 @@ mod tests {
       .call_llm_inner(
         &input(),
         1,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::from_secs(3_600),
       )
@@ -1279,15 +1617,15 @@ mod tests {
       text_turn(),
     ]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     let first = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await;
     let second = activities
-      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
       .await;
 
     // Assert
@@ -1304,12 +1642,12 @@ mod tests {
       MockError::request("bad request"),
     )]]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     let failure = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect_err("the request fails");
     let error = failure.into_activity_error();
@@ -1345,7 +1683,7 @@ mod tests {
     let storage = Arc::new(InMemoryLogStorage::new());
     let activities =
       activities_with_registry(&model, log_storage(&storage), registry);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
@@ -1353,7 +1691,7 @@ mod tests {
       .call_llm_inner(
         &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
         1,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::ZERO,
       )
@@ -1422,14 +1760,14 @@ mod tests {
       Arc::new(InMemoryLogStorage::new()),
       registry,
     );
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let output = activities
       .call_llm_inner(
         &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
         1,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::ZERO,
       )
@@ -1554,11 +1892,11 @@ mod tests {
     let model = stream_model([text_turn()]);
     let storage: Arc<dyn LogStorage> = Arc::new(FailingActiveRecordsStorage);
     let activities = activities_with_storage(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let failure = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect_err("storage fails");
     let error = failure.into_activity_error();
@@ -1605,14 +1943,14 @@ mod tests {
     let model = stream_model([text_turn()]);
     let activities =
       activities_with_registry(&model, log_storage(&storage), registry);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let output = activities
       .call_llm_inner(
         &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
         2,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::ZERO,
       )
@@ -1653,14 +1991,14 @@ mod tests {
       Arc::new(InMemoryLogStorage::new()),
       registry,
     );
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     activities
       .call_llm_inner(
         &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
         1,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::ZERO,
       )
@@ -1738,14 +2076,14 @@ mod tests {
     let model = stream_model([text_turn()]);
     let activities =
       activities_with_registry(&model, log_storage(&storage), registry);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     activities
       .call_llm_inner(
         &input_with(second_message_id, snapshot),
         1,
-        &mut sink,
+        &emitter,
         &heartbeat,
         Duration::ZERO,
       )
@@ -1785,11 +2123,11 @@ mod tests {
       MockError::request("SENSITIVE-PROVIDER-DETAIL"),
     )]]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let failure = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect_err("the provider fails");
     let error = failure.into_activity_error();
@@ -1811,10 +2149,10 @@ mod tests {
     let (_guard, collector) = crate::agent::test_support::capture();
     let model = stream_model([text_turn()]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
 
     let failure = activities
-      .call_llm_inner(&input(), 1, &mut sink, &FailingHeartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &FailingHeartbeat, Duration::ZERO)
       .await
       .expect_err("the heartbeat fails");
     trace_failure(&input(), 1, &failure);
@@ -1856,12 +2194,12 @@ mod tests {
       .await
       .expect("the session stores the question");
     let activities = activities(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the turn succeeds");
 
@@ -1889,16 +2227,16 @@ mod tests {
     let model = stream_model([text_turn(), text_turn()]);
     let storage = Arc::new(InMemoryLogStorage::new());
     let activities = activities(&model, Arc::clone(&storage));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     let first_output = activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the first attempt succeeds");
     let replayed_output = activities
-      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the retried attempt succeeds");
     assert_eq!(replayed_output, first_output);
@@ -1957,11 +2295,11 @@ mod tests {
       .await
       .expect("pre-existing message is stored");
     let activities = activities(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     let error = activities
-      .call_llm_inner(&input(), 2, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect_err("missing result metadata must not trigger another call");
 
@@ -1997,12 +2335,12 @@ mod tests {
       .await
       .expect("the session stores the prompt");
     let activities = activities(&model, storage);
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the turn succeeds");
 
@@ -2045,12 +2383,12 @@ mod tests {
       MockStreamEvent::FinalResponse(finish),
     ]]);
     let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
-    let mut sink = MemorySink::new();
+    let (emitter, _sink) = test_emitter();
     let heartbeat = CountingHeartbeat::default();
 
     // Act
     activities
-      .call_llm_inner(&input(), 1, &mut sink, &heartbeat, Duration::ZERO)
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
       .await
       .expect("the turn succeeds");
 
@@ -2061,5 +2399,413 @@ mod tests {
       .find(|event| event.message == "completion turn was truncated")
       .expect("the truncation is traced");
     assert_eq!(warning.level, tracing::Level::WARN);
+  }
+  #[tokio::test]
+  async fn single_content_type_opens_only_its_stream() {
+    let model =
+      stream_model([vec![MockStreamEvent::text("only text"), final_event()]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let (emitter, sink) = test_emitter();
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect("turn succeeds");
+
+    assert!(output.message_id.is_some());
+    let received = sink.received();
+    assert_ne!(received.len(), 0);
+    assert!(
+      received
+        .iter()
+        .all(|envelope| envelope.kind() == "llm.text")
+    );
+  }
+
+  #[tokio::test]
+  async fn empty_generation_opens_no_stream() {
+    let model = stream_model([vec![final_event()]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let (emitter, sink) = test_emitter();
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect("empty generation succeeds without streams");
+
+    assert_eq!(output.message_id, None);
+    assert_eq!(sink.sends(), 0);
+  }
+
+  #[tokio::test]
+  async fn provider_failure_mid_stream_emits_error_and_stores_nothing() {
+    let model = stream_model([vec![
+      MockStreamEvent::reasoning_delta("thinking"),
+      MockStreamEvent::text("hello"),
+      MockStreamEvent::error("boom"),
+    ]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let (emitter, sink) = test_emitter();
+    let heartbeat = CountingHeartbeat::default();
+
+    let error = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect_err("provider failure fails the turn");
+    assert!(matches!(error, LlmFailure::Provider(_)));
+    let source = Source::new("agent", "session");
+    for kind in ["llm.text", "llm.reasoning"] {
+      let position = crate::stream::identity::Position::Activity {
+        message_id: input().message_id().to_owned(),
+        call_id: None,
+      };
+      let stream_id = crate::stream::identity::positioned_stream_id(
+        &source,
+        &position,
+        kind,
+        Some(input().message_id()),
+      );
+      let stream = sink.stream(&stream_id).expect("stream opened");
+      assert!(!stream.is_completed());
+      assert!(stream.error().is_some());
+    }
+    assert_eq!(stored(&activities).await.len(), 0);
+  }
+
+  #[tokio::test]
+  async fn unconfirmed_end_does_not_store_and_retry_uses_higher_attempt() {
+    let model = stream_model([
+      vec![MockStreamEvent::text("hello"), final_event()],
+      vec![MockStreamEvent::text("hello"), final_event()],
+    ]);
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let activities = activities(&model, storage);
+    let sink = TestSink::scripted(
+      [Reply::confirm(), Reply::confirm(), Reply::retryable()],
+      Reply::confirm(),
+    );
+    let deadline = default_deadline();
+
+    let first = emitter_with(
+      sink.clone(),
+      short_policy(),
+      1,
+      deadline,
+      Duration::from_secs(600),
+      None,
+    );
+    let heartbeat = CountingHeartbeat::default();
+    let error = activities
+      .call_llm_inner(&input(), 1, &first, &heartbeat, Duration::ZERO)
+      .await
+      .expect_err("unconfirmed End fails the turn");
+    assert!(matches!(error, LlmFailure::Emission(_)));
+    assert!(error.is_retryable());
+    assert_eq!(stored(&activities).await.len(), 0);
+
+    let second = emitter_with(
+      sink.clone(),
+      short_policy(),
+      2,
+      deadline,
+      Duration::from_secs(600),
+      None,
+    );
+    let output = activities
+      .call_llm_inner(&input(), 2, &second, &heartbeat, Duration::ZERO)
+      .await
+      .expect("retry succeeds");
+    assert!(output.message_id.is_some());
+    assert_eq!(stored(&activities).await.len(), 1);
+    let chunks: Vec<_> = sink
+      .sent()
+      .into_iter()
+      .filter_map(|envelope| envelope.chunk().cloned())
+      .collect();
+    let stream_id = chunks.first().expect("chunk sent").stream_id().clone();
+    assert!(chunks.iter().all(|chunk| chunk.stream_id() == &stream_id));
+    assert!(
+      chunks
+        .iter()
+        .any(|chunk| chunk.attempt() == Attempt::new(1, 0))
+    );
+    assert!(
+      chunks
+        .iter()
+        .any(|chunk| chunk.attempt() == Attempt::new(2, 0))
+    );
+    let stream = sink.stream(&stream_id).expect("stream rebuilt");
+    assert_eq!(stream.attempt(), Attempt::new(2, 0));
+    assert!(stream.is_completed());
+  }
+
+  #[tokio::test]
+  async fn unconfirmed_chunk_sends_error_and_returns_retryable() {
+    let model = stream_model([vec![
+      MockStreamEvent::text("hello"),
+      MockStreamEvent::text(" world"),
+      final_event(),
+    ]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let sink = TestSink::scripted(
+      [Reply::confirm(), Reply::retryable()],
+      Reply::retryable(),
+    );
+    let emitter = emitter_with(
+      sink.clone(),
+      short_policy(),
+      1,
+      default_deadline(),
+      Duration::from_secs(600),
+      None,
+    );
+    let heartbeat = CountingHeartbeat::default();
+
+    let error = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect_err("failed chunk fails the turn");
+    assert!(matches!(error, LlmFailure::Emission(_)));
+    assert!(error.is_retryable());
+    assert_eq!(stored(&activities).await.len(), 0);
+    let phases: Vec<_> = sink
+      .sent()
+      .iter()
+      .filter_map(|envelope| envelope.chunk().map(crate::stream::Chunk::phase))
+      .collect();
+    assert_eq!(phases, vec![Phase::Start, Phase::Delta, Phase::Error]);
+    let source = Source::new("agent", "session");
+    let position = crate::stream::identity::Position::Activity {
+      message_id: input().message_id().to_owned(),
+      call_id: None,
+    };
+    let stream_id = crate::stream::identity::positioned_stream_id(
+      &source,
+      &position,
+      "llm.text",
+      Some(input().message_id()),
+    );
+    let stream = sink.stream(&stream_id).expect("stream started");
+    assert!(!stream.is_completed());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn expired_activity_budget_fails_before_sending() {
+    let model =
+      stream_model([vec![MockStreamEvent::text("hello"), final_event()]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let sink = TestSink::confirming();
+    let channel_heartbeat = Arc::new(ChannelHeartbeat::new());
+    let channel_heartbeat_ref = Arc::clone(&channel_heartbeat);
+    let heartbeat: Arc<dyn crate::stream::retry::Heartbeat> =
+      channel_heartbeat_ref;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let emitter = emitter_with(
+      sink.clone(),
+      RetryPolicy::default(),
+      1,
+      deadline,
+      Duration::from_secs(1),
+      Some((Duration::from_millis(20), heartbeat)),
+    );
+    let heartbeat_loop = CountingHeartbeat::default();
+
+    let error = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat_loop, Duration::ZERO)
+      .await
+      .expect_err("no useful budget fails immediately");
+    assert!(matches!(
+      error,
+      LlmFailure::Emission(EmitError::Unconfirmed {
+        last_error: EmitCause::BudgetExhausted,
+        ..
+      })
+    ));
+    assert_eq!(sink.sends(), 0);
+    assert_eq!(channel_heartbeat.count(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn effective_window_is_clamped_and_heartbeats_during_backoff() {
+    let model =
+      stream_model([vec![MockStreamEvent::text("hello"), final_event()]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let sink = TestSink::scripted(
+      [],
+      Reply::retryable_after(Duration::from_millis(500)),
+    );
+    let channel_heartbeat = Arc::new(ChannelHeartbeat::new());
+    let channel_heartbeat_ref = Arc::clone(&channel_heartbeat);
+    let heartbeat: Arc<dyn crate::stream::retry::Heartbeat> =
+      channel_heartbeat_ref;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let emitter = emitter_with(
+      sink.clone(),
+      RetryPolicy::default(),
+      1,
+      deadline,
+      Duration::from_secs(2),
+      Some((Duration::from_millis(20), heartbeat)),
+    );
+    let heartbeat_loop = CountingHeartbeat::default();
+
+    let error = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat_loop, Duration::ZERO)
+      .await
+      .expect_err("not confirmed within the effective window");
+    let LlmFailure::Emission(EmitError::Unconfirmed {
+      last_error: EmitCause::BudgetExhausted,
+      ..
+    }) = error
+    else {
+      panic!("expected budget exhaustion, got {error:?}");
+    };
+    assert!(sink.sends() >= 1);
+    assert!(channel_heartbeat.count() >= 2);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn heartbeat_is_recorded_during_slow_chunk_send() {
+    let model =
+      stream_model([vec![MockStreamEvent::text("hello"), final_event()]]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let sink =
+      TestSink::scripted([], Reply::confirm_after(Duration::from_millis(100)));
+    let channel_heartbeat = Arc::new(ChannelHeartbeat::new());
+    let channel_heartbeat_ref = Arc::clone(&channel_heartbeat);
+    let heartbeat: Arc<dyn crate::stream::retry::Heartbeat> =
+      channel_heartbeat_ref;
+    let emitter = emitter_with(
+      sink,
+      RetryPolicy::default(),
+      1,
+      tokio::time::Instant::now() + Duration::from_secs(600),
+      Duration::from_secs(600),
+      Some((Duration::from_millis(20), heartbeat)),
+    );
+    let heartbeat_loop = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat_loop, Duration::ZERO)
+      .await
+      .expect("slow send succeeds");
+    assert!(output.message_id.is_some());
+    assert!(channel_heartbeat.count() >= 2);
+  }
+
+  #[tokio::test]
+  async fn noop_sink_completes_the_turn_without_error() {
+    let model = stream_model([text_turn()]);
+    let activities = activities(&model, Arc::new(InMemoryLogStorage::new()));
+    let runtime = StreamRuntime::new(
+      crate::stream::noop_sink(),
+      crate::stream::retry::ResolvedStreamConfig::default(),
+    );
+    let emitter = runtime.emitter(EmissionContext {
+      source: Source::new("agent", "session"),
+      position: Position::Activity {
+        message_id: input().message_id().to_owned(),
+        call_id: None,
+      },
+      activity_attempt: 1,
+      clock: Arc::new(SystemClock),
+      deadline: default_deadline(),
+      start_to_close: Duration::from_secs(600),
+      heartbeat: None,
+    });
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect("no-op sink accepts without error");
+
+    assert!(output.message_id.is_some());
+    assert_eq!(stored(&activities).await.len(), 1);
+  }
+  #[tokio::test]
+  async fn stored_message_retry_does_not_emit_again() {
+    let model = stream_model([text_turn()]);
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let activities = activities_with_storage(&model, log_storage(&storage));
+    let sink = TestSink::confirming();
+    let emitter = emitter_with(
+      sink.clone(),
+      RetryPolicy::default(),
+      1,
+      default_deadline(),
+      Duration::from_secs(600),
+      None,
+    );
+    let heartbeat = CountingHeartbeat::default();
+    activities
+      .call_llm_inner(&input(), 1, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect("first turn succeeds");
+    let sends_before = sink.sends();
+    assert_ne!(sends_before, 0);
+    let heartbeat = CountingHeartbeat::default();
+
+    let output = activities
+      .call_llm_inner(&input(), 2, &emitter, &heartbeat, Duration::ZERO)
+      .await
+      .expect("stored turn is returned without calling the model");
+
+    assert!(output.message_id.is_some());
+    assert_eq!(heartbeat.beats(), 0);
+    assert_eq!(sink.sends(), sends_before);
+  }
+
+  #[tokio::test]
+  async fn unconfirmed_end_does_not_persist_tool_calls() {
+    let registry = registry_with_tools();
+    let snapshot = snapshot_for(&registry, &agent_with_tools(&["search"]));
+    let model = stream_model([vec![
+      MockStreamEvent::text("calling a tool"),
+      MockStreamEvent::tool_call(
+        "call-1",
+        "search",
+        serde_json::json!({"query": "rust"}),
+      ),
+      final_event(),
+    ]]);
+    let storage = Arc::new(InMemoryLogStorage::new());
+    let activities =
+      activities_with_registry(&model, log_storage(&storage), registry);
+    let sink = TestSink::scripted(
+      [Reply::confirm(), Reply::confirm(), Reply::retryable()],
+      Reply::confirm(),
+    );
+    let emitter = emitter_with(
+      sink,
+      short_policy(),
+      1,
+      default_deadline(),
+      Duration::from_secs(600),
+      None,
+    );
+    let heartbeat = CountingHeartbeat::default();
+
+    let error = activities
+      .call_llm_inner(
+        &input_with("01JGFJJZ00AAAAAAAAAAAAAAAA", snapshot),
+        1,
+        &emitter,
+        &heartbeat,
+        Duration::ZERO,
+      )
+      .await
+      .expect_err("unconfirmed End blocks persistence and tool calls");
+    assert!(matches!(error, LlmFailure::Emission(_)));
+    assert!(error.is_retryable());
+    assert!(
+      storage
+        .find_active_record("agent", "session", "01JGFJJZ00AAAAAAAAAAAAAAAA",)
+        .await
+        .expect("storage reads")
+        .is_none()
+    );
   }
 }

@@ -2,9 +2,12 @@ Pay particular attention to the text in bold, marked with asterisks (**text**)
 
 # Before writing code
 
+# Before writing code
+
 - If the plan is ambiguous or violates a rule here, ask the user. Do not resolve it yourself.
 - Ask questions and write user-facing messages in the prompt language.
 - Remove unnecessary complexity; encapsulate necessary complexity.
+- Apply SOLID principles (especially Single Responsibility Principle) and DRY; avoid over-engineering or premature abstractions.
 
 # Before marking done
 
@@ -15,6 +18,13 @@ Pay particular attention to the text in bold, marked with asterisks (**text**)
 
 - Read root module header comments first to rule out irrelevant submodules.
 - Drill into submodule headers only when unsure or when that is the target.
+
+# Decisions and concepts
+
+- Recorded in owner-module `//!` docs (`# Concepts`, `# Decisions`),
+  indexed in the crate root. Read them before planning or coding.
+- **Never contradict or change them** without user approval or a change marked in the current task.
+- One definition per concept, one meaning per name.
 
 # Research dependencies
 
@@ -31,6 +41,8 @@ Read the real signatures, doc comments, `tests.rs` and `examples/` there.
 - `agent/`: config, builders, workflow loop (state machine), activity.
 - `memory/session/`: Redis storage, conversation messages, streaming.
 - `skill/`: builders, manager.
+- `tools/`: 
+- `stream/`: 
 - `identity`: shared identifiers.
 
 # Public API
@@ -79,6 +91,11 @@ This section outranks style and brevity.
 - **Avoid reallocations when final size is known: `Vec::with_capacity`, `String::with_capacity`**.
 - Do not optimize without an identified bottleneck.
 - Clone / `Cow` / iterator / signature rules are basic hygiene, not speculative optimization.
+
+# Modules
+
+- **Never** use `mod.rs`; use `nodule.rs` (with submodules in `nodule/`) instead.
+- Module files (`<module>.rs` directory roots) may contain only comments, `use` statements, re-exports (`pub use`), and macro invocations/definitions. Nothing else.
 
 # Constructors (`new` / `from_*`)
 

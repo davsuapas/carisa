@@ -9,9 +9,10 @@
 //! # Configuration file
 //!
 //! The root object requires `schema_version: 1` and accepts `providers`,
-//! `transport`, `models`, `defaults`, and `agent_runtime`. Unknown sections
-//! are rejected. Provider and model collections are objects keyed by each
-//! entry's `name` and `id`, respectively; mismatched keys are errors. Loading
+//! `transport`, `models`, `defaults`, `stream`, and `agent_runtime`. Unknown
+//! sections and unknown fields inside them are rejected. Provider and model
+//! collections are objects keyed by each entry's `name` and `id`,
+//! respectively; mismatched keys are errors. Loading
 //! a file creates a fresh builder. Repeated entries with the same key replace
 //! the complete entry, not individual fields. Repeated `transport` and
 //! `defaults` values also replace the complete value; builder calls to
@@ -47,6 +48,13 @@
 //!     }
 //!   },
 //!   "defaults": { "model": "gpt-4o" },
+//!   "stream": {
+//!     "window_ms": 30000,
+//!     "initial_wait_ms": 100,
+//!     "backoff_factor": 2.0,
+//!     "max_wait_ms": 10000,
+//!     "kind_windows_ms": { "llm.text": 30000 }
+//!   },
 //!   "agent_runtime": {
 //!     "worker": { "task_queue": "carisa-agents" },
 //!     "workflow": {
@@ -67,6 +75,13 @@
 //!         },
 //!         "heartbeat_timeout_ms": 60000
 //!       },
+//!       "publish": {
+//!         "schedule": {
+//!           "start_to_close_timeout_ms": 35000,
+//!           "retry": { "maximum_attempts": 2 }
+//!         },
+//!         "heartbeat_timeout_ms": 17500
+//!       },
 //!       "default_retry": {
 //!         "initial_interval_ms": 100,
 //!         "backoff_coefficient": 2.0,
@@ -80,7 +95,27 @@
 //! Retry blocks are overrides: a field present in an activity wins, a missing
 //! one inherits `default_retry`, and a missing one there uses the type
 //! default (5 attempts, 100 ms, 2.0, 10 s). `maximum_interval_ms: null`
-//! removes the cap.
+//! removes the cap. The LLM activity defaults to a `600 s` start-to-close and
+//! `60 s` heartbeat. The publishing activity defaults its start-to-close to
+//! the largest configured stream window plus `5 s` and its heartbeat to
+//! `min(20 s, start_to_close / 2)`; validation rejects a publishing
+//! start-to-close that does not cover the maximum stream window plus the
+//! derived deadline margin.
+//!
+//! The message sink is Rust-only: pass one `Arc<dyn MessageSink>` with
+//! [`AgentPlatformBuilder::message_sink`] to share it across platforms. Without
+//! a sink the platform uses a shared no-op sink that accepts and discards
+//! emissions without error. The `stream` section or
+//! [`AgentPlatformBuilder::stream_config`] sets the retry window, backoff, and
+//! per-kind window overrides; invalid values fail at build with stable
+//! `stream.*` paths. [`AgentPlatform::stream`] returns the resolved sink,
+//! policy, and configured windows as a [`PlatformStream`] without exposing
+//! transport types. Agents cannot configure the sink, stream, LLM, or
+//! publishing timeouts and heartbeats; derived values such as the local
+//! heartbeat interval, SDK throttle, and deadline margin are not configurable.
+//! Read the transport-independent channel decisions in [`crate::stream`] and
+//! the emitter guide on [`crate::stream::Emitter`] before changing channel
+//! configuration or emission behavior.
 //!
 //! Provider `kind` identifies a registered provider dialect: use a vendor
 //! name when it has one dialect, or `vendor/format` otherwise. A gateway
@@ -110,8 +145,10 @@
 //! declarations and tool defaults.
 //!
 //! Tool properties resolve independently through tool → agent → platform →
-//! default (`timeout = "5s"`, `max_output = "8KiB"`, `retries = 3`); each
-//! level overrides only the properties it declares. The failure policy does
+//! default (`timeout = "5s"`, `retries = 3`, `total_timeout = timeout ×
+//! attempts`, `heartbeat = min(30 s, 80 % timeout)`, `max_output = "8KiB"`);
+//! each level overrides only the properties it declares and resolved tools
+//! validate heartbeat and total timeout bounds. The failure policy does
 //! not cascade by property: an agent either inherits the platform policy or
 //! replaces it completely, and the default when neither declares one is
 //! `continue`. See [`crate::tools`] for the complete authoring and
@@ -135,9 +172,16 @@ use crate::{
   agent::activities::preamble::PreambleActivities,
   identity::AgentId,
   memory::session::LogStorage,
+  stream::{
+    EmitActivities, MessageSink, RetryPolicy, RetryWindow, StreamConfig,
+    StreamRuntime, retry::ResolvedStreamConfig,
+  },
   tools::{
     ActivityTool, WorkflowTool,
-    catalog::{ToolCatalog, ToolSnapshot, platform_declarations},
+    catalog::{
+      CatalogError, ToolCatalog, ToolSnapshot, platform_declarations,
+      validate_tool_settings_for,
+    },
     declaration::{normalize_declared_names, validate_declared_names},
     registry::{ToolRegistry, activity_pending, workflow_pending},
     workflow_runtime::WorkflowToolDispatch,
@@ -166,6 +210,53 @@ const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
 
 /// Inclusive bounds for nucleus sampling.
 const TOP_P_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
+/// Resolved output-channel configuration exposed by an [`AgentPlatform`].
+///
+/// The view owns a clone of the shared sink and the validated stream policy.
+/// It exposes no transport types; every message still carries only the
+/// execution's `agent_id` and `session_id`.
+#[derive(Clone)]
+pub struct PlatformStream {
+  sink: Arc<dyn MessageSink>,
+  config: ResolvedStreamConfig,
+}
+
+impl std::fmt::Debug for PlatformStream {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PlatformStream")
+      .field("sink", &"Arc<dyn MessageSink>")
+      .field("config", &self.config)
+      .finish()
+  }
+}
+
+impl PlatformStream {
+  /// Returns the shared message sink referenced by the platform.
+  pub fn sink(&self) -> &Arc<dyn MessageSink> {
+    &self.sink
+  }
+
+  /// Returns the platform's configured default retry window.
+  pub const fn window(&self) -> RetryWindow {
+    self.config.window()
+  }
+
+  /// Returns the configured retry window for one message kind.
+  pub fn window_for(&self, kind: &str) -> RetryWindow {
+    self.config.window_for(kind)
+  }
+
+  /// Returns the validated retry policy shared by the platform.
+  pub const fn policy(&self) -> &RetryPolicy {
+    self.config.policy()
+  }
+
+  /// Builds the shared channel runtime injected into emitting activities.
+  pub(crate) fn runtime(&self) -> StreamRuntime {
+    StreamRuntime::new(Arc::clone(&self.sink), self.config.clone())
+  }
+}
 
 /// Configuration to run agents at runtime.
 #[derive(Builder, Clone)]
@@ -202,6 +293,15 @@ pub struct AgentPlatform {
   /// Failure policy applied when an agent does not override it.
   #[builder(default, setter(name = "tool_failure_policy_values"))]
   tool_failure_policy: Option<ToolFailurePolicy>,
+  /// Shared message sink for this platform.
+  #[builder(default, setter(name = "message_sink_values"))]
+  message_sink: Option<Arc<dyn MessageSink>>,
+  /// Stream retry configuration overrides.
+  #[builder(default, setter(name = "stream_config_values"))]
+  stream_config: Option<StreamConfig>,
+  /// Resolved stream configuration cached after build validation.
+  #[builder(default, setter(custom))]
+  resolved_stream: ResolvedStreamConfig,
   /// Worker-local tool descriptors and constructed instances.
   #[builder(default, setter(custom))]
   tool_registry: ToolRegistry,
@@ -221,6 +321,12 @@ impl std::fmt::Debug for AgentPlatform {
       .field("tools", &self.tools)
       .field("tool_config", &self.tool_config)
       .field("tool_failure_policy", &self.tool_failure_policy)
+      .field(
+        "message_sink",
+        &self.message_sink.as_ref().map(|_| "Arc<dyn MessageSink>"),
+      )
+      .field("stream_config", &self.stream_config)
+      .field("resolved_stream", &self.resolved_stream)
       .field("tool_registry", &self.tool_registry)
       .field("log_storage", &"Arc<dyn LogStorage>")
       .finish()
@@ -239,6 +345,12 @@ impl std::fmt::Debug for AgentPlatformBuilder {
       .field("tools", &self.tools)
       .field("tool_config", &self.tool_config)
       .field("tool_failure_policy", &self.tool_failure_policy)
+      .field(
+        "message_sink",
+        &self.message_sink.as_ref().map(|_| "Arc<dyn MessageSink>"),
+      )
+      .field("stream_config", &self.stream_config)
+      .field("resolved_stream", &self.resolved_stream)
       .field("tool_registry", &self.tool_registry)
       .field("log_storage", &"Arc<dyn LogStorage>")
       .finish()
@@ -340,6 +452,34 @@ impl AgentPlatformBuilder {
   #[must_use]
   pub fn runtime_config(mut self, runtime: AgentRuntimeConfig) -> Self {
     self.runtime = Some(runtime);
+    self
+  }
+
+  /// Sets the shared message sink used by this platform.
+  ///
+  /// The same `Arc` can be configured on several platforms; each message still
+  /// carries only the emitting execution's `agent_id` and `session_id`. When no
+  /// sink is configured the platform uses a shared no-op sink that accepts and
+  /// discards emissions without error. Agents cannot override the sink.
+  #[must_use]
+  pub fn message_sink(mut self, sink: Arc<dyn MessageSink>) -> Self {
+    self.message_sink = Some(Some(sink));
+    self
+  }
+
+  /// Sets the platform stream retry configuration.
+  ///
+  /// The value replaces the stream defaults and any `stream` section loaded
+  /// from JSON. Windows, backoff, and per-kind windows are validated when the
+  /// platform is built, reporting stable `stream.*` paths on failure.
+  /// Defaults are a `30 s` window, `100 ms` initial wait, `2.0` factor, and
+  /// `10 s` maximum wait; the configured window is always bounded by the
+  /// activity deadline and derived margin at emission time. See the emitter
+  /// guide on [`crate::stream::Emitter`] for the effective window and error
+  /// contract.
+  #[must_use]
+  pub fn stream_config(mut self, config: StreamConfig) -> Self {
+    self.stream_config = Some(Some(config));
     self
   }
 
@@ -447,6 +587,7 @@ impl AgentPlatformBuilder {
       .finalize()
       .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
     platform.validate()?;
+    platform.resolved_stream = platform.resolve_stream_config()?;
     Ok(platform)
   }
 
@@ -501,6 +642,16 @@ impl AgentPlatformBuilder {
                 source,
               },
             )?);
+        }
+        "stream" => {
+          self.stream_config = Some(Some(
+            serde_json::from_value::<StreamConfig>(value).map_err(
+              |source| PlatformError::Json {
+                path: "stream".to_owned(),
+                source,
+              },
+            )?,
+          ));
         }
         unknown => {
           return Err(PlatformError::invalid(
@@ -606,6 +757,9 @@ impl AgentPlatform {
       tools: Vec::new(),
       tool_config: None,
       tool_failure_policy: None,
+      message_sink: None,
+      stream_config: None,
+      resolved_stream: ResolvedStreamConfig::default(),
       tool_registry: ToolRegistry::new(),
       log_storage,
     }
@@ -656,6 +810,48 @@ impl AgentPlatform {
     self.tool_failure_policy
   }
 
+  /// Returns the resolved output-channel configuration for this platform.
+  ///
+  /// The result references the shared sink and the validated stream policy
+  /// without exposing any concrete transport type. A platform without a
+  /// configured sink returns the shared no-op sink.
+  pub fn stream(&self) -> PlatformStream {
+    PlatformStream {
+      sink: self
+        .message_sink
+        .clone()
+        .unwrap_or_else(crate::stream::noop_sink),
+      config: self.resolved_stream.clone(),
+    }
+  }
+
+  /// Returns the largest configured stream window used for publish validation.
+  pub(crate) fn max_stream_window(&self) -> RetryWindow {
+    self.resolved_stream.max_window()
+  }
+
+  /// Returns the configured stream snapshot recorded in workflow input.
+  pub(crate) fn stream_config_snapshot(&self) -> StreamConfig {
+    self.stream_config.clone().unwrap_or_default()
+  }
+
+  /// Resolves and validates the configured stream section with its paths.
+  fn resolve_stream_config(
+    &self,
+  ) -> Result<ResolvedStreamConfig, PlatformError> {
+    self.stream_config.as_ref().map_or_else(
+      || Ok(ResolvedStreamConfig::default()),
+      |config| {
+        ResolvedStreamConfig::from_config(config).map_err(|error| {
+          PlatformError::invalid(
+            format!("stream.{}", error.field),
+            error.message,
+          )
+        })
+      },
+    )
+  }
+
   /// Builds the immutable tool snapshot for one agent.
   pub(super) fn tool_snapshot_for(
     &self,
@@ -668,7 +864,7 @@ impl AgentPlatform {
       self.tool_failure_policy,
       agent,
     )
-    .map_err(|error| PlatformError::invalid("tools", error.to_string()))?;
+    .map_err(catalog_error)?;
     let snapshot = catalog.into_snapshot();
     snapshot
       .verify_against(&self.tool_registry)
@@ -693,12 +889,23 @@ impl AgentPlatform {
   /// an agent runtime cannot be built and [`WorkflowError::Registration`] when
   /// the workflow cannot be registered.
   pub(crate) fn worker_options(&self) -> Result<WorkerOptions, WorkflowError> {
-    self.runtime.validate()?;
+    let resolved_stream = self.resolve_stream_config()?;
+    self.runtime.validate(resolved_stream.max_window())?;
 
     let runtimes = Arc::new(self.agent_runtimes()?);
     let registry = Arc::new(self.tool_registry.clone());
     let workflow_dispatch =
       WorkflowToolDispatch::from_registry(registry.as_ref());
+    let stream_runtime = self.stream().runtime();
+    let publish = crate::agent::runtime_config::resolve_publish(
+      self.runtime.activities().publish(),
+      resolved_stream.max_window(),
+      self.runtime.activities().default_retry(),
+    )?;
+    let emit = EmitActivities::new(
+      stream_runtime.clone(),
+      std::time::Duration::from_millis(publish.start_to_close_timeout_ms),
+    );
     let preamble = PreambleActivities::new(
       Arc::clone(&self.log_storage),
       Arc::clone(&runtimes),
@@ -706,9 +913,22 @@ impl AgentPlatform {
     let tools = ToolsActivities::new(
       Arc::clone(&self.log_storage),
       Arc::clone(&registry),
+      stream_runtime.clone(),
     );
-    let llm =
-      LlmActivities::new(Arc::clone(&self.log_storage), runtimes, registry);
+    let llm = LlmActivities::new(
+      Arc::clone(&self.log_storage),
+      runtimes,
+      registry,
+      stream_runtime,
+      std::time::Duration::from_millis(
+        self
+          .runtime
+          .activities()
+          .llm()
+          .schedule()
+          .start_to_close_timeout_ms(),
+      ),
+    );
     let worker_options =
       WorkerOptions::new(self.runtime.worker().task_queue().to_owned())
         .max_cached_workflows(self.runtime.worker().max_cached_workflows())
@@ -718,6 +938,7 @@ impl AgentPlatform {
         .register_activities(preamble)
         .register_activities(tools)
         .register_activities(llm)
+        .register_activities(emit)
         .build();
 
     Ok(worker_options)
@@ -757,7 +978,8 @@ impl AgentPlatform {
   /// [`PlatformError::Invalid`] at the offending path, or
   /// [`PlatformError::SchemaVersion`] for an unsupported schema.
   pub(crate) fn validate(&self) -> Result<(), PlatformError> {
-    self.runtime.validate()?;
+    let resolved_stream = self.resolve_stream_config()?;
+    self.runtime.validate(resolved_stream.max_window())?;
 
     if self.providers.is_empty() {
       return Err(PlatformError::invalid(
@@ -860,6 +1082,27 @@ impl AgentPlatform {
     }
 
     self.validate_tool_declarations()?;
+    self.validate_platform_tool_settings()?;
+    for agent in &self.agents {
+      self.tool_snapshot_for(agent)?;
+    }
+    Ok(())
+  }
+
+  /// Validates platform-level resolved tool settings even without agents.
+  fn validate_platform_tool_settings(&self) -> Result<(), PlatformError> {
+    for name in &self.tools {
+      let Some(registered) = self.tool_registry.get(name) else {
+        continue;
+      };
+      validate_tool_settings_for(
+        name,
+        registered.descriptor().metadata(),
+        None,
+        self.tool_config.as_ref(),
+      )
+      .map_err(catalog_error)?;
+    }
     Ok(())
   }
 
@@ -1032,6 +1275,16 @@ fn validate_generation(
   }
 
   Ok(())
+}
+
+/// Maps catalog errors to platform errors with stable setting paths.
+fn catalog_error(error: CatalogError) -> PlatformError {
+  match error {
+    CatalogError::InvalidSetting { path, message } => {
+      PlatformError::invalid(path, message)
+    }
+    other => PlatformError::invalid("tools", other.to_string()),
+  }
 }
 
 fn upsert_by<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &str) {
@@ -2482,6 +2735,118 @@ mod tests {
   }
 
   #[test]
+  fn platform_resolves_tool_heartbeat_and_total_timeout_cascade() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Use echo.".to_owned())
+      .tools(["echo"])
+      .tool_config(
+        ToolConfig::default()
+          .timeout("4s")
+          .total_timeout("8s")
+          .heartbeat("2s")
+          .build()
+          .expect("config valid"),
+      )
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let platform = valid_builder()
+      .tool_config(
+        ToolConfig::default()
+          .timeout("10s")
+          .total_timeout("30s")
+          .heartbeat("5s")
+          .build()
+          .expect("config valid"),
+      )
+      .activity_tool(EchoTool)
+      .agent(agent.clone())
+      .build()
+      .expect("platform builds");
+
+    let snapshot = platform.tool_snapshot_for(&agent).expect("snapshot builds");
+    let tool = snapshot.tool("echo").expect("echo present");
+
+    assert_eq!(tool.timeout(), Some(std::time::Duration::from_secs(4)));
+    assert_eq!(
+      tool.total_timeout(),
+      Some(std::time::Duration::from_secs(8))
+    );
+    assert_eq!(tool.heartbeat(), Some(std::time::Duration::from_secs(2)));
+
+    let agent_without_config = crate::agent::AgentBuilder::default()
+      .id("defaulted".to_owned())
+      .instructions("Use echo.".to_owned())
+      .tools(["echo"])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let snapshot = platform
+      .tool_snapshot_for(&agent_without_config)
+      .expect("snapshot builds");
+    let tool = snapshot.tool("echo").expect("echo present");
+    assert_eq!(tool.timeout(), Some(std::time::Duration::from_secs(10)));
+    assert_eq!(
+      tool.total_timeout(),
+      Some(std::time::Duration::from_secs(30))
+    );
+    assert_eq!(tool.heartbeat(), Some(std::time::Duration::from_secs(5)));
+  }
+
+  #[test]
+  fn invalid_resolved_tool_heartbeat_fails_with_stable_path() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Use echo.".to_owned())
+      .tools(["echo"])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let result = valid_builder()
+      .tool_config(
+        ToolConfig::default()
+          .timeout("5s")
+          .heartbeat("5s")
+          .build()
+          .expect("config valid"),
+      )
+      .activity_tool(EchoTool)
+      .agent(agent)
+      .build();
+    let error = result.expect_err("heartbeat must be below the tool timeout");
+
+    let rendered = error.to_string();
+    assert!(rendered.contains("tools.echo.heartbeat"), "{rendered}");
+  }
+
+  #[test]
+  fn invalid_resolved_total_timeout_fails_with_stable_path() {
+    let agent = crate::agent::AgentBuilder::default()
+      .id("agent".to_owned())
+      .instructions("Use echo.".to_owned())
+      .tools(["echo"])
+      .model("gpt-4o")
+      .build()
+      .expect("agent builds");
+    let result = valid_builder()
+      .tool_config(
+        ToolConfig::default()
+          .timeout("5s")
+          .total_timeout("4s")
+          .build()
+          .expect("config valid"),
+      )
+      .activity_tool(EchoTool)
+      .agent(agent)
+      .build();
+    let error = result.expect_err("total timeout must cover the tool timeout");
+
+    let rendered = error.to_string();
+    assert!(rendered.contains("tools.echo.total_timeout"), "{rendered}");
+  }
+
+  #[test]
   fn platform_enables_always_loaded_skill_tools_only() {
     let always_loaded = crate::PlatformSkillBuilder::default()
       .id("always".to_owned())
@@ -2523,5 +2888,305 @@ mod tests {
 
     assert!(loaded.tool("echo").expect("echo present").is_enabled());
     assert!(!unloaded.tool("echo").expect("echo present").is_enabled());
+  }
+
+  #[derive(Debug, Default)]
+  struct RecordingSink {
+    sends: std::sync::atomic::AtomicUsize,
+  }
+
+  #[async_trait::async_trait]
+  impl MessageSink for RecordingSink {
+    async fn send(
+      &self,
+      _envelope: &crate::stream::Envelope,
+    ) -> Result<(), crate::stream::SendError> {
+      self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      Ok(())
+    }
+  }
+
+  fn stream_with(
+    configure: impl FnOnce(
+      crate::stream::StreamConfigBuilder,
+    ) -> crate::stream::StreamConfigBuilder,
+  ) -> crate::stream::StreamConfig {
+    configure(crate::stream::StreamConfigBuilder::default())
+      .build()
+      .expect("no required fields")
+  }
+
+  #[test]
+  fn stream_defaults_expose_sink_policy_and_activity_defaults() {
+    let platform = valid_builder().build().expect("valid platform");
+    let stream = platform.stream();
+
+    assert_eq!(stream.window().millis(), 30_000);
+    assert_eq!(stream.window_for("llm.text").millis(), 30_000);
+    assert_eq!(
+      stream.policy().initial_wait(),
+      std::time::Duration::from_millis(100)
+    );
+    assert_eq!(stream.policy().factor(), 2.0);
+    assert_eq!(
+      stream.policy().max_wait(),
+      std::time::Duration::from_secs(10)
+    );
+    let llm = platform.runtime_config().activities().llm();
+    assert_eq!(llm.schedule().start_to_close_timeout_ms(), 600_000);
+    assert_eq!(llm.heartbeat_timeout_ms(), 60_000);
+    let runtime = platform.runtime_config();
+    let publish = crate::agent::runtime_config::resolve_publish(
+      runtime.activities().publish(),
+      platform.max_stream_window(),
+      runtime.activities().default_retry(),
+    )
+    .expect("publish defaults are valid");
+    assert_eq!(publish.start_to_close_timeout_ms, 35_000);
+    assert_eq!(publish.heartbeat_timeout_ms, 17_500);
+    assert_eq!(publish.schedule_to_close_timeout_ms, None);
+
+    let other = valid_builder().build().expect("valid platform");
+    assert!(Arc::ptr_eq(stream.sink(), other.stream().sink()));
+  }
+
+  #[test]
+  fn stream_json_section_resolves_windows_and_builder_replaces_it() {
+    let content = r#"{
+      "schema_version": 1,
+      "providers": {"openai": {
+        "name": "openai",
+        "kind": "openai",
+        "api_key": {"literal": "file-key"}
+      }},
+      "models": {"gpt-4o": {
+        "id": "gpt-4o",
+        "provider": "openai"
+      }},
+      "stream": {
+        "window_ms": 5000,
+        "initial_wait_ms": 250,
+        "backoff_factor": 1.5,
+        "max_wait_ms": 2000,
+        "kind_windows_ms": {"llm.text": 45000}
+      }
+    }"#;
+    let platform = load_file_config(content)
+      .log_storage(Arc::new(InMemoryLogStorage::new()))
+      .build()
+      .expect("stream section is valid");
+    let stream = platform.stream();
+
+    assert_eq!(stream.window().millis(), 5_000);
+    assert_eq!(stream.window_for("llm.text").millis(), 45_000);
+    assert_eq!(stream.window_for("llm.reasoning").millis(), 5_000);
+    assert_eq!(stream.policy().factor(), 1.5);
+    assert_eq!(
+      stream.policy().initial_wait(),
+      std::time::Duration::from_millis(250)
+    );
+    let runtime = platform.runtime_config();
+    let publish = crate::agent::runtime_config::resolve_publish(
+      runtime.activities().publish(),
+      platform.max_stream_window(),
+      runtime.activities().default_retry(),
+    )
+    .expect("publish default uses the maximum kind window");
+    assert_eq!(publish.start_to_close_timeout_ms, 50_000);
+    assert_eq!(publish.heartbeat_timeout_ms, 20_000);
+
+    let replaced = load_file_config(content)
+      .log_storage(Arc::new(InMemoryLogStorage::new()))
+      .stream_config(stream_with(|builder| builder.window_ms(10_000)))
+      .build()
+      .expect("builder stream config is valid");
+    assert_eq!(replaced.stream().window().millis(), 10_000);
+    assert_eq!(replaced.stream().window_for("llm.text").millis(), 10_000);
+  }
+
+  #[test]
+  fn stream_json_section_rejects_unknown_fields() {
+    let path = std::env::temp_dir()
+      .join(format!("carisa-stream-{}.json", ulid::Ulid::generate()));
+    fs::write(
+      &path,
+      r#"{
+        "schema_version": 1,
+        "stream": { "unknown": 1 }
+      }"#,
+    )
+    .expect("temporary config is written");
+    let result = AgentPlatformBuilder::from_file(&path);
+    fs::remove_file(path).expect("temporary config is removed");
+
+    let error = result.expect_err("unknown stream fields are rejected");
+    assert!(error.to_string().contains("stream"), "{error}");
+    assert!(error.to_string().contains("unknown"), "{error}");
+  }
+
+  #[rstest]
+  #[case::zero_window(
+    stream_with(|builder| builder.window_ms(0)),
+    "stream.window_ms"
+  )]
+  #[case::zero_initial_wait(
+    stream_with(|builder| builder.initial_wait_ms(0)),
+    "stream.initial_wait_ms"
+  )]
+  #[case::low_factor(
+    stream_with(|builder| builder.backoff_factor(0.5)),
+    "stream.backoff_factor"
+  )]
+  #[case::nan_factor(
+    stream_with(|builder| builder.backoff_factor(f64::NAN)),
+    "stream.backoff_factor"
+  )]
+  #[case::max_below_initial(
+    stream_with(|builder| builder.initial_wait_ms(500).max_wait_ms(400)),
+    "stream.max_wait_ms"
+  )]
+  #[case::zero_kind_window(
+    stream_with(|builder| builder.kind_windows_ms(
+      std::collections::BTreeMap::from([("llm.text".to_owned(), 0)])
+    )),
+    "stream.kind_windows_ms.llm.text"
+  )]
+  fn invalid_stream_config_fails_with_stable_path(
+    #[case] config: StreamConfig,
+    #[case] expected_path: &str,
+  ) {
+    let error = valid_builder()
+      .stream_config(config)
+      .build()
+      .expect_err("invalid stream config fails at build");
+
+    assert!(
+      error.to_string().contains(expected_path),
+      "expected `{expected_path}` in `{error}`"
+    );
+  }
+
+  #[test]
+  fn publish_validation_uses_the_maximum_kind_window() {
+    let runtime = AgentRuntimeConfigBuilder::default()
+      .activities(
+        crate::agent::runtime_config::ActivitiesConfigBuilder::default()
+          .publish(
+            crate::agent::runtime_config::PublishSettingsBuilder::default()
+              .schedule(
+                crate::agent::runtime_config::PublishScheduleBuilder::default()
+                  .start_to_close_timeout_ms(50_000)
+                  .build()
+                  .expect("no required fields"),
+              )
+              .build()
+              .expect("no required fields"),
+          )
+          .build()
+          .expect("no required fields"),
+      )
+      .build()
+      .expect("no required fields");
+    let stream = stream_with(|builder| {
+      builder.kind_windows_ms(std::collections::BTreeMap::from([(
+        "llm.text".to_owned(),
+        50_000,
+      )]))
+    });
+
+    let error = valid_builder()
+      .runtime_config(runtime)
+      .stream_config(stream)
+      .build()
+      .expect_err("publish start does not cover the kind window and margin");
+
+    assert!(
+      error.to_string().contains(
+        "agent_runtime.activities.publish.schedule.start_to_close_timeout_ms"
+      ),
+      "{error}"
+    );
+
+    let default_publish = valid_builder()
+      .stream_config(stream_with(|builder| {
+        builder.kind_windows_ms(std::collections::BTreeMap::from([(
+          "llm.text".to_owned(),
+          50_000,
+        )]))
+      }))
+      .build()
+      .expect("default publish covers the maximum kind window");
+    let runtime = default_publish.runtime_config();
+    let publish = crate::agent::runtime_config::resolve_publish(
+      runtime.activities().publish(),
+      default_publish.max_stream_window(),
+      runtime.activities().default_retry(),
+    )
+    .expect("publish defaults resolve");
+    assert_eq!(publish.start_to_close_timeout_ms, 55_000);
+  }
+
+  #[test]
+  fn platforms_share_the_configured_sink_instance_and_default_noop() {
+    let sink: Arc<dyn MessageSink> = Arc::new(RecordingSink::default());
+    let first = valid_builder()
+      .message_sink(Arc::clone(&sink))
+      .build()
+      .expect("first platform builds");
+    let second = valid_builder()
+      .message_sink(Arc::clone(&sink))
+      .build()
+      .expect("second platform builds");
+
+    assert!(Arc::ptr_eq(first.stream().sink(), second.stream().sink()));
+    assert!(Arc::ptr_eq(first.stream().sink(), &sink));
+
+    let noop_a = valid_builder().build().expect("noop platform builds");
+    let noop_b = valid_builder().build().expect("noop platform builds");
+    assert!(Arc::ptr_eq(noop_a.stream().sink(), noop_b.stream().sink()));
+    assert!(!Arc::ptr_eq(first.stream().sink(), noop_a.stream().sink()));
+    let cloned = first.clone();
+    assert!(Arc::ptr_eq(first.stream().sink(), cloned.stream().sink()));
+  }
+
+  #[test]
+  fn agent_definition_cannot_set_sink_stream_or_activity_timeouts() {
+    let agent =
+      serde_json::from_value::<crate::agent::Agent>(serde_json::json!({
+        "id": "agent-a",
+        "instructions": "Instructions",
+        "domain_skills": [],
+        "platform_skills": [],
+        "model": { "id": "gpt-4o" },
+        "stream": { "window_ms": 1 },
+        "message_sink": "ignored",
+        "llm": { "heartbeat_timeout_ms": 1 },
+        "publish": { "heartbeat_timeout_ms": 1 }
+      }))
+      .expect("agent definition deserializes");
+    let platform = valid_builder()
+      .stream_config(stream_with(|builder| builder.window_ms(5_000)))
+      .agent(agent)
+      .build()
+      .expect("platform builds");
+
+    assert_eq!(platform.stream().window().millis(), 5_000);
+    assert_eq!(
+      platform
+        .runtime_config()
+        .activities()
+        .llm()
+        .schedule()
+        .start_to_close_timeout_ms(),
+      600_000
+    );
+    assert_eq!(
+      platform
+        .runtime_config()
+        .activities()
+        .publish()
+        .heartbeat_timeout_ms(),
+      None
+    );
   }
 }

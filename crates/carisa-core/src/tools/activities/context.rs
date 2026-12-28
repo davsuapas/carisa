@@ -1,84 +1,13 @@
-//! Internal tool execution, finalization, and workflow control operations.
+//! Shared activity context, heartbeat coordination, and journal operations.
 //!
-//! # Why these are activities
-//!
-//! The Temporal workflow must be deterministic and replayable, so it cannot
-//! read or write storage, call a provider, invoke a tool client, or perform
-//! network I/O directly. Every such effect is isolated in an activity so
-//! Temporal can apply timeouts, heartbeats, retries, and idempotent recovery.
-//! This is not specific to Redis: storage goes through the `LogStorage`
-//! abstraction, which can be Redis in production or in-memory in tests and
-//! local setups. A tool activity may also call external services and perform
-//! its own I/O, so the activity boundary is about side effects and durability,
-//! not about a particular storage backend.
-//!
-//! The pure pieces stay in the workflow: the state machine, snapshot
-//! prechecks, batch planning, failure-policy application, and the workflow
-//! tool `decide` function. They never touch storage or external services.
-//!
-//! # Activity map
-//!
-//! ```text
-//! classify_tools        reads stored args, runs worker classifier
-//!                       returns only call_id + class/category
-//! execute_tool          reads args, start marker, tool call, result append
-//!                       returns only terminal status
-//! finalize_tool         appends a brief terminal result for a failure,
-//!                       precheck error, or omitted call; retries until stored
-//! read_tool_projection  reads stored args, returns declared bounded view
-//! materialize_tool      reads full args + small decision, stores complete
-//!                       workflow tool result, returns only status
-//! ```
-//!
-//! Inputs crossing the activity boundary carry only identities, tool name and
-//! version, bounded projections, or small decisions. Arguments and complete
-//! results stay in the session journal.
-//!
-//! # Activity tool execution and recovery
-//!
-//! Activity tools execute in the worker through [`executor::ToolExecutor`].
-//! The executor reads the call arguments from the stored assistant message,
-//! checks the deterministic terminal result record before doing any work,
-//! writes the idempotent start marker only when no result exists, invokes the
-//! registered tool instance once, and stores the complete semantic result.
-//! Storage and tool infrastructure failures are returned as short stable
-//! errors so Temporal can retry them under the frozen tool policy; semantic
-//! results never cross the activity boundary beyond their terminal status.
-//!
-//! ```text
-//! execute_tool(ids + name/version)
-//!   -> terminal result already stored? -> return stored status
-//!   -> read stored call args -> validate
-//!   -> append start marker
-//!   -> run tool with message_id + call_id key
-//!   -> append complete result (first writer wins)
-//!   -> return status only
-//! ```
-//!
-//! A non-idempotent tool resolves a single Temporal attempt. If it fails after
-//! its start marker was written, [`executor::ToolExecutor::finalize`] derives
-//! the uncertain `Unknown` state from the journal; without a start marker the
-//! call is `NotExecuted`. The finalization activity receives only call
-//! identities and a small reason category, never a raw error, and uses the
-//! same result identifier and idempotent append as a successful call.
-//!
-//! Workflow tools use two generic control activities implemented in
-//! [`control`]. Reading returns only the declared bounded view of the stored
-//! arguments, and materialization receives the full arguments from storage
-//! plus the bounded decision, stores the complete result, and returns only
-//! the terminal status. A contract violation in the view or decision becomes
-//! a brief semantic error result instead of crossing the Event History.
-//!
-//! Dynamic concurrency classification lives in [`classification`]: one
-//! activity per batch reads stored arguments and returns only call ids and
-//! classes or failure categories.
-//!
-//! Effective Temporal options are computed from the immutable run snapshot in
-//! [`options`], never from live platform or agent configuration.
+//! This module adapts the per-call identity and Temporal heartbeat to tool
+//! execution, and owns idempotent journal writes shared by execution and
+//! workflow-tool materialization. Concrete activity adapters are in sibling
+//! modules; this module contains no Temporal SDK calls.
 
 #![expect(
   clippy::redundant_pub_crate,
-  reason = "submodules stay private and their items are never re-exported"
+  reason = "the context module stays private behind the activities facade"
 )]
 #![expect(
   unreachable_pub,
@@ -86,36 +15,35 @@
             this crate-private module"
 )]
 
-use std::fmt;
+use std::{
+  fmt,
+  sync::Arc,
+  time::{Duration, SystemTime},
+};
 
-use super::descriptor::{CanonicalName, Version};
-use super::implementation::ToolInfrastructureError;
-use super::metadata::ToolKind;
-use super::registry::{InvocationError, RegisteredTool, ToolRegistry};
-use super::store::{
+use tokio::time::Instant;
+
+use super::executor::ToolStatusOutput;
+use crate::tools::descriptor::{CanonicalName, Version};
+use crate::tools::implementation::{ToolContext, ToolInfrastructureError};
+use crate::tools::metadata::ToolKind;
+use crate::tools::registry::{InvocationError, RegisteredTool, ToolRegistry};
+use crate::tools::store::{
   self, CallRecordState, StoreError, ToolCallResult, result_record_id,
 };
-use crate::memory::session::{
-  AppendOutcome, LogError, LogRecord, LogStorage, MessageId,
+use crate::{
+  memory::session::{
+    AppendOutcome, LogError, LogRecord, LogStorage, MessageId,
+  },
+  stream::{
+    Emitter, StreamRuntime,
+    emitter::EmissionContext,
+    identity::Position,
+    retry::{HeartbeatConfig, SystemClock},
+  },
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-
-pub(crate) mod classification;
-pub(crate) mod control;
-pub(crate) mod executor;
-pub(crate) mod options;
-
-pub(crate) use control::{
-  ToolControl, ToolMaterializeInput, ToolProjectionInput, ToolProjectionOutput,
-};
-pub(crate) use executor::{
-  ToolExecutionInput, ToolFinalizationInput, ToolFinalizationReason,
-  ToolStatusOutput,
-};
-pub(crate) use options::{
-  control_activity_options, finalization_activity_options,
-};
 
 /// Stable error produced by internal tool execution or control logic.
 ///
@@ -284,10 +212,161 @@ impl ToolCallReference {
 pub(crate) trait ToolHeartbeat: Send + Sync {
   /// Records one activity heartbeat.
   async fn beat(&self) -> Result<(), ToolInfrastructureError>;
+
+  /// Returns the configured heartbeat timeout, when the activity heartbeats.
+  fn heartbeat_timeout(&self) -> Option<Duration> {
+    None
+  }
+}
+
+/// Activity facts required to build a call emitter and runtime heartbeat.
+pub(crate) struct ToolActivityContext {
+  heartbeat: Arc<dyn ToolHeartbeat>,
+  attempt: u32,
+  deadline: Option<SystemTime>,
+}
+
+impl ToolActivityContext {
+  /// Builds the context for one activity attempt.
+  pub(crate) const fn new(
+    heartbeat: Arc<dyn ToolHeartbeat>,
+    attempt: u32,
+    deadline: Option<SystemTime>,
+  ) -> Self {
+    Self {
+      heartbeat,
+      attempt,
+      deadline,
+    }
+  }
+
+  /// Returns the heartbeat sink of the running activity.
+  pub(crate) fn heartbeat(&self) -> &Arc<dyn ToolHeartbeat> {
+    &self.heartbeat
+  }
+
+  /// Returns the Temporal attempt number.
+  pub(crate) const fn attempt(&self) -> u32 {
+    self.attempt
+  }
+
+  /// Returns the activity deadline, when Temporal reports one.
+  pub(crate) const fn deadline(&self) -> Option<SystemTime> {
+    self.deadline
+  }
+}
+
+/// Runs one tool future while registering coalesced empty heartbeats.
+///
+/// The heartbeat interval is half the configured heartbeat timeout. The
+/// heartbeat and the future run in the same future through `select!`, so
+/// cancelling the activity drops both and leaves no detached task.
+pub(crate) async fn with_tool_heartbeat<F, T>(
+  future: F,
+  heartbeat: Arc<dyn ToolHeartbeat>,
+) -> Result<T, ToolInfrastructureError>
+where
+  F: Future<Output = T>,
+{
+  let Some(timeout) = heartbeat.heartbeat_timeout() else {
+    return Ok(future.await);
+  };
+  let interval = timeout.checked_div(2).unwrap_or(Duration::ZERO);
+  if interval.is_zero() {
+    return Ok(future.await);
+  }
+
+  let mut future = std::pin::pin!(future);
+  let mut next = Instant::now()
+    .checked_add(interval)
+    .unwrap_or_else(Instant::now);
+  loop {
+    tokio::select! {
+      biased;
+      output = &mut future => return Ok(output),
+      () = tokio::time::sleep_until(next) => {
+        heartbeat.beat().await?;
+        next = Instant::now()
+          .checked_add(interval)
+          .unwrap_or_else(Instant::now);
+      }
+    }
+  }
+}
+
+/// Adapter from the tool heartbeat contract to the channel heartbeat trait.
+struct ToolHeartbeatAdapter(Arc<dyn ToolHeartbeat>);
+
+#[async_trait]
+impl crate::stream::retry::Heartbeat for ToolHeartbeatAdapter {
+  async fn beat(&self) -> Result<(), String> {
+    self.0.beat().await.map_err(|error| error.to_string())
+  }
+}
+
+/// Builds the emitter and context of one tool call.
+pub(crate) fn tool_context(
+  call: &ToolCallReference,
+  runtime: &StreamRuntime,
+  activity: &ToolActivityContext,
+  start_to_close: Duration,
+) -> ToolContext {
+  let emitter = emitter_for_call(call, runtime, activity, start_to_close);
+  let heartbeat = Arc::clone(activity.heartbeat());
+  ToolContext::for_call(
+    idempotency_key(call.message_id(), call.call_id()),
+    move || {
+      let heartbeat = Arc::clone(&heartbeat);
+      async move { heartbeat.beat().await }
+    },
+    emitter,
+  )
+}
+
+/// Builds the emitter bound to the call source and activity facts.
+fn emitter_for_call(
+  call: &ToolCallReference,
+  runtime: &StreamRuntime,
+  activity: &ToolActivityContext,
+  start_to_close: Duration,
+) -> Emitter {
+  let now = Instant::now();
+  let deadline = activity.deadline().map_or_else(
+    || now.checked_add(start_to_close).unwrap_or_else(Instant::now),
+    |deadline| {
+      let remaining = deadline
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+      now.checked_add(remaining).unwrap_or_else(Instant::now)
+    },
+  );
+  let heartbeat = activity
+    .heartbeat()
+    .heartbeat_timeout()
+    .filter(|timeout| !timeout.is_zero())
+    .map(|timeout| {
+      HeartbeatConfig::new(
+        timeout,
+        Arc::new(ToolHeartbeatAdapter(Arc::clone(activity.heartbeat()))),
+      )
+    });
+  let context = EmissionContext {
+    source: crate::stream::Source::new(call.agent_id(), call.session_id()),
+    position: Position::Activity {
+      message_id: call.message_id().to_owned(),
+      call_id: Some(call.call_id().to_owned()),
+    },
+    activity_attempt: activity.attempt(),
+    clock: Arc::new(SystemClock),
+    deadline,
+    start_to_close,
+    heartbeat,
+  };
+  runtime.emitter(context)
 }
 
 /// Resolves one registered tool and checks its kind and major.
-pub(super) fn resolve_tool<'a>(
+pub(crate) fn resolve_tool<'a>(
   registry: &'a ToolRegistry,
   tool_name: &str,
   version: Version,
@@ -317,14 +396,13 @@ pub(super) fn idempotency_key(message_id: &str, call_id: &str) -> String {
 }
 
 /// Appends a terminal result idempotently and returns the winning status.
-pub(super) async fn append_result(
+pub(crate) async fn append_result(
   storage: &dyn LogStorage,
   call: &ToolCallReference,
   result: ToolCallResult,
 ) -> Result<ToolStatusOutput, ToolActivityError> {
   let status = result.status();
-  let record_id =
-    result_record_id(call.message_id(), call.call_id());
+  let record_id = result_record_id(call.message_id(), call.call_id());
   let record = result
     .into_record(call.agent_id(), call.session_id())
     .map_err(|error| ToolActivityError::from_store(&error))?;
@@ -372,7 +450,7 @@ pub(super) async fn append_result(
 }
 
 /// Appends one start marker idempotently.
-pub(super) async fn append_start(
+pub(crate) async fn append_start(
   storage: &dyn LogStorage,
   call: &ToolCallReference,
 ) -> Result<(), ToolActivityError> {

@@ -185,14 +185,15 @@ pub use config::{
 pub use error::{PlatformError, WorkflowError};
 pub use llm::{FinalMessage, UsageSummary};
 pub use machine::{AgentFailure, AgentResult, AgentStatus, FailureStage};
-pub use platform::{AgentPlatform, AgentPlatformBuilder};
+pub use platform::{AgentPlatform, AgentPlatformBuilder, PlatformStream};
 pub use provider::ProviderId;
 pub use runtime_config::{
   ActivitiesConfig, ActivitiesConfigBuilder, ActivitySchedule,
   ActivityScheduleBuilder, AgentRuntimeConfig, AgentRuntimeConfigBuilder,
   IdConflictPolicy, LlmSettings, LlmSettingsBuilder, PreambleSettings,
-  PreambleSettingsBuilder, RetryConfig, RetryConfigBuilder, WorkerConfig,
-  WorkerConfigBuilder, WorkflowConfig, WorkflowConfigBuilder,
+  PreambleSettingsBuilder, PublishSchedule, PublishScheduleBuilder,
+  PublishSettings, PublishSettingsBuilder, RetryConfig, RetryConfigBuilder,
+  WorkerConfig, WorkerConfigBuilder, WorkflowConfig, WorkflowConfigBuilder,
 };
 pub use secret::Secret;
 pub use types::{Agent, AgentBuilder, AgentModel, AgentModelBuilder};

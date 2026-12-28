@@ -19,6 +19,7 @@ use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::metadata::{Concurrency, Idempotency};
+use crate::stream::{EmitError, Emitter};
 
 type HeartbeatFuture =
   Pin<Box<dyn Future<Output = Result<(), ToolInfrastructureError>> + Send>>;
@@ -110,19 +111,49 @@ impl<E> From<ToolInfrastructureError> for ToolFailure<E> {
   }
 }
 
-/// Runtime context passed to an activity tool call.
+/// Converts an unconfirmed emission into a semantic tool failure.
 ///
-/// The context exposes only the idempotency key for the current call and a
-/// heartbeat operation. It deliberately hides Temporal's workflow and
-/// activity contexts so authoring code does not depend on them.
+/// Tools that emit through [`ToolContext::emitter`] can return the error to
+/// the model as part of the tool result instead of failing Temporal's
+/// infrastructure retry policy. The runtime itself never makes that
+/// conversion; the tool decides it explicitly.
+impl From<EmitError> for ToolFailure<EmitError> {
+  fn from(error: EmitError) -> Self {
+    match error {
+      EmitError::Unconfirmed { .. } => Self::Semantic(error),
+      EmitError::Heartbeat { .. } | EmitError::IdentityExhausted => {
+        Self::Infrastructure(ToolInfrastructureError::from(error.to_string()))
+      }
+    }
+  }
+}
+
+/// Runtime context passed to an activity tool call or workflow tool
+/// materialization.
+///
+/// The context exposes the stable idempotency key for the current call, an
+/// emitter bound to the call, and a heartbeat operation. It deliberately
+/// hides Temporal's workflow and activity contexts so authoring code does not
+/// depend on them.
 ///
 /// The platform derives the idempotency key from `message_id + call_id` and
 /// delivers the same value on every retry of the call. The tool only has to
 /// forward it to its external effect; the workflow neither stores nor
 /// interprets the key, so deduplication remains the tool's contract.
+///
+/// The emitter fixes the source (`agent_id` and `session_id`), logical
+/// position, activity attempt, deadline, and configured heartbeat from the
+/// call context; the tool cannot replace the sink or source. Complete and
+/// chunked emission wait inside the tool call while the runtime keeps
+/// heartbeating during execution and the emitter keeps heartbeating during
+/// waits and backoffs, in the same future. Returning an [`EmitError`] as a
+/// [`ToolFailure::Semantic`] result makes an unconfirmed send visible to the
+/// model without an infrastructure retry; the runtime never performs that
+/// conversion itself. See [`Emitter`] for the emitter guide and contracts.
 pub struct ToolContext {
   idempotency_key: String,
   heartbeat: Option<HeartbeatFn>,
+  emitter: Emitter,
 }
 
 impl fmt::Debug for ToolContext {
@@ -131,6 +162,7 @@ impl fmt::Debug for ToolContext {
       .debug_struct("ToolContext")
       .field("idempotency_key", &self.idempotency_key)
       .field("heartbeat", &self.heartbeat.is_some())
+      .field("emitter", &self.emitter)
       .finish()
   }
 }
@@ -142,10 +174,12 @@ impl ToolContext {
     Self {
       idempotency_key: idempotency_key.into(),
       heartbeat: None,
+      emitter: Emitter::test_emitter(),
     }
   }
 
-  /// Creates a context with a heartbeat callback.
+  /// Creates a context with a heartbeat callback for tests.
+  #[cfg(test)]
   pub(crate) fn with_heartbeat<F, Fut>(
     idempotency_key: impl Into<String>,
     heartbeat: F,
@@ -157,6 +191,24 @@ impl ToolContext {
     Self {
       idempotency_key: idempotency_key.into(),
       heartbeat: Some(Arc::new(move || Box::pin(heartbeat()))),
+      emitter: Emitter::test_emitter(),
+    }
+  }
+
+  /// Creates the runtime context of one tool call.
+  pub(crate) fn for_call<F, Fut>(
+    idempotency_key: impl Into<String>,
+    heartbeat: F,
+    emitter: Emitter,
+  ) -> Self
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), ToolInfrastructureError>> + Send + 'static,
+  {
+    Self {
+      idempotency_key: idempotency_key.into(),
+      heartbeat: Some(Arc::new(move || Box::pin(heartbeat()))),
+      emitter,
     }
   }
 
@@ -165,6 +217,17 @@ impl ToolContext {
   /// The same key is delivered on every retry of the call.
   pub fn idempotency_key(&self) -> &str {
     &self.idempotency_key
+  }
+
+  /// Returns the emitter bound to the current tool call.
+  ///
+  /// The emitter fixes the source, position, activity attempt, deadline, and
+  /// configured heartbeat from the execution context and provides complete
+  /// and chunked emission without exposing the sink or transport. See
+  /// [`Emitter`] for configuration, emission options, the effective window,
+  /// deterministic identifiers, and error handling.
+  pub const fn emitter(&self) -> &Emitter {
+    &self.emitter
   }
 
   /// Reports liveness to the running activity.
@@ -283,9 +346,15 @@ pub trait ActivityTool: Send + Sync + 'static {
 /// The deterministic [`decide`](Self::decide) receives only the declared
 /// typed view and returns a small decision. The asynchronous
 /// [`materialize`](Self::materialize) runs in an activity, receives the full
-/// arguments and the decision, and returns the complete output for the
-/// runtime to store. Workflow tools are always barriers and never expose
-/// activity metadata such as timeouts, retries, or idempotency.
+/// arguments, the decision, and a [`ToolContext`], and returns the complete
+/// output for the runtime to store. [`decide`](Self::decide) is pure and
+/// cannot emit; [`materialize`](Self::materialize) can emit complete or
+/// chunked messages through [`ToolContext::emitter`]. The emitter is bound to
+/// the call source and heartbeat context, and an emission error returned as
+/// [`ToolFailure::Semantic`] stays a model-visible result instead of an
+/// infrastructure retry. See [`Emitter`] for the emitter guide. Workflow
+/// tools are always barriers and never expose activity metadata such as
+/// timeouts, retries, or idempotency.
 ///
 /// In the attribute, `max_output` uses a positive integer with `B`, `KiB`,
 /// or `MiB`; a dynamic path returns `usize` or `Option<usize>`.
@@ -327,8 +396,16 @@ pub trait WorkflowTool: Send + Sync + 'static {
   fn decide(view: Self::View) -> Self::Decision;
 
   /// Builds the complete output from the full arguments and the decision.
+  ///
+  /// The runtime supplies a [`ToolContext`] bound to the current call, so
+  /// materialization can emit through [`ToolContext::emitter`] while
+  /// [`Self::decide`] stays pure and cannot emit. The context's emitter fixes
+  /// the call's source, position, attempt, deadline, and heartbeat; see
+  /// [`Emitter`] for complete messages, chunked streams, the effective
+  /// window, and error handling.
   fn materialize(
     &self,
+    ctx: &ToolContext,
     args: Self::Args,
     decision: Self::Decision,
   ) -> impl Future<Output = Result<Self::Output, ToolFailure<Self::Error>>> + Send;
@@ -429,6 +506,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       args: Self::Args,
       decision: Self::Decision,
     ) -> impl Future<Output = Result<Self::Output, ToolFailure<Self::Error>>> + Send

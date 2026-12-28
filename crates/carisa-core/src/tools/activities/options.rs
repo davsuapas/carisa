@@ -24,7 +24,7 @@ use crate::tools::{
 };
 
 /// Per-attempt timeout used by finalization and control activities.
-const CONTROL_START_TO_CLOSE: Duration = Duration::from_secs(30);
+pub(crate) const CONTROL_START_TO_CLOSE: Duration = Duration::from_secs(30);
 
 /// Finite retry budget for read and materialization control activities.
 const CONTROL_MAX_ATTEMPTS: u32 = 5;
@@ -75,6 +75,32 @@ pub(crate) fn control_activity_options() -> ActivityOptions {
         .maximum_attempts(CONTROL_MAX_ATTEMPTS)
         .build(),
     )
+    .build()
+}
+
+/// Builds options for workflow tool materialization, which may emit.
+///
+/// The materialization activity configures the derived tool heartbeat
+/// `min(30 s, 80 % of start_to_close)` so the runtime and emitter record
+/// coalesced heartbeats while the tool runs and while a send waits or
+/// retries.
+pub(crate) fn materialize_activity_options() -> ActivityOptions {
+  let start_to_close = DEFAULT_TOOL_TIMEOUT;
+  let heartbeat = Duration::from_secs(4);
+  let schedule_to_close = start_to_close
+    .checked_mul(DEFAULT_TOOL_RETRIES)
+    .unwrap_or(Duration::MAX);
+  let close_timeouts = ActivityCloseTimeouts::ScheduleAndStartToClose {
+    schedule_to_close,
+    start_to_close,
+  };
+  ActivityOptions::with_close_timeouts(close_timeouts)
+    .retry_policy(
+      RetryPolicy::builder()
+        .maximum_attempts(DEFAULT_TOOL_RETRIES)
+        .build(),
+    )
+    .maybe_heartbeat_timeout(Some(heartbeat))
     .build()
 }
 
@@ -243,7 +269,10 @@ mod tests {
       options.close_timeouts.schedule_to_close(),
       Some(Duration::from_secs(20))
     );
-    assert_eq!(options.heartbeat_timeout, None);
+    assert_eq!(
+      options.heartbeat_timeout,
+      Some(Duration::from_millis(3_200))
+    );
     let policy = options.retry_policy.expect("retry policy is set");
     assert_eq!(policy.maximum_attempts(), 5);
   }
@@ -407,5 +436,26 @@ mod tests {
     );
     let policy = options.retry_policy.expect("retry policy is set");
     assert_eq!(policy.maximum_attempts(), maximum_attempts);
+  }
+  #[test]
+  fn materialize_options_configure_derived_heartbeat() {
+    let options = materialize_activity_options();
+
+    assert_eq!(
+      options.close_timeouts.start_to_close(),
+      Some(Duration::from_secs(5))
+    );
+    assert_eq!(options.heartbeat_timeout, Some(Duration::from_secs(4)));
+    assert_eq!(
+      options.close_timeouts.schedule_to_close(),
+      Some(Duration::from_secs(15))
+    );
+    assert_eq!(
+      options
+        .retry_policy
+        .expect("retry policy is set")
+        .maximum_attempts(),
+      DEFAULT_TOOL_RETRIES
+    );
   }
 }

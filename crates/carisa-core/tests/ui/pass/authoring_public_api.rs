@@ -84,6 +84,7 @@ impl WorkflowTool for InvoiceTool {
 
   fn materialize(
     &self,
+    _ctx: &ToolContext,
     _args: InvoiceArgs,
     _decision: InvoiceDecision,
   ) -> impl Future<Output = Result<(), ToolFailure<()>>> + Send {

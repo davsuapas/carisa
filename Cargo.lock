@@ -238,6 +238,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2",
  "temporalio-client",
  "temporalio-common",
  "temporalio-sdk",

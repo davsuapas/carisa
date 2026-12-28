@@ -634,10 +634,10 @@ mod tests {
       ActivityTool, ToolContext, ToolFailure, ToolInfrastructureError, Version,
       WorkflowTool,
       activities::{
-        ToolCallReference, ToolControl, ToolExecutionInput,
-        ToolFinalizationInput, ToolFinalizationReason, ToolHeartbeat,
-        ToolMaterializeInput, ToolProjectionInput, ToolProjectionOutput,
-        executor::ToolExecutor,
+        ToolActivityContext, ToolCallReference, ToolControl,
+        ToolExecutionInput, ToolFinalizationInput, ToolFinalizationReason,
+        ToolHeartbeat, ToolMaterializeInput, ToolProjectionInput,
+        ToolProjectionOutput, executor::ToolExecutor,
       },
       activity_tool,
       registry::{ToolRegistry, activity_pending, workflow_pending},
@@ -645,6 +645,29 @@ mod tests {
       workflow_tool,
     },
   };
+
+  fn stream_runtime() -> crate::stream::StreamRuntime {
+    crate::stream::StreamRuntime::test_runtime()
+  }
+
+  fn activity_context_with(
+    heartbeat: Arc<dyn ToolHeartbeat>,
+  ) -> ToolActivityContext {
+    ToolActivityContext::new(heartbeat, 1, None)
+  }
+
+  fn activity_context() -> ToolActivityContext {
+    struct NoopHeartbeat;
+
+    #[async_trait]
+    impl ToolHeartbeat for NoopHeartbeat {
+      async fn beat(&self) -> Result<(), ToolInfrastructureError> {
+        Ok(())
+      }
+    }
+
+    activity_context_with(Arc::new(NoopHeartbeat))
+  }
 
   /// Small helper: builds storage over a mock connection with a very
   /// low blocking threshold by default, so tests can opt in to the
@@ -1740,6 +1763,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       args: RedisInvoiceArgs,
       decision: RedisInvoiceDecision,
     ) -> impl Future<
@@ -1921,16 +1945,16 @@ mod tests {
     let registry = activity_registry(RedisEchoTool {
       calls: Arc::clone(&calls),
     });
-    let executor = ToolExecutor::new(&storage, &registry);
+    let executor = ToolExecutor::new(&storage, &registry, stream_runtime());
     let input = ToolExecutionInput::new(tool_call(), ECHO_TOOL, tool_version());
     let heartbeat: Arc<dyn ToolHeartbeat> = Arc::new(RedisTestHeartbeat);
 
     let first = executor
-      .execute(&input, Arc::clone(&heartbeat))
+      .execute(&input, &activity_context_with(Arc::clone(&heartbeat)))
       .await
       .expect("first execution succeeds");
     let retry = executor
-      .execute(&input, heartbeat)
+      .execute(&input, &activity_context_with(heartbeat))
       .await
       .expect("retry reads the stored result");
 
@@ -1975,7 +1999,7 @@ mod tests {
       MockRedisConnection::new(commands).assert_all_commands_consumed();
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
     let registry = ToolRegistry::new();
-    let executor = ToolExecutor::new(&storage, &registry);
+    let executor = ToolExecutor::new(&storage, &registry, stream_runtime());
 
     let output = executor
       .finalize(&ToolFinalizationInput::new(
@@ -2007,7 +2031,7 @@ mod tests {
       MockRedisConnection::new(commands).assert_all_commands_consumed();
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
     let registry = ToolRegistry::new();
-    let executor = ToolExecutor::new(&storage, &registry);
+    let executor = ToolExecutor::new(&storage, &registry, stream_runtime());
 
     let output = executor
       .finalize(&ToolFinalizationInput::new(
@@ -2044,7 +2068,7 @@ mod tests {
       MockRedisConnection::new(commands).assert_all_commands_consumed();
     let storage = storage_with_mock(mock, DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
     let registry = ToolRegistry::new();
-    let executor = ToolExecutor::new(&storage, &registry);
+    let executor = ToolExecutor::new(&storage, &registry, stream_runtime());
     let input = ToolFinalizationInput::new(tool_call(), reason);
 
     let first = executor.finalize(&input).await.expect("first stores");
@@ -2086,7 +2110,7 @@ mod tests {
     let registry = workflow_registry(RedisInvoiceTool {
       calls: Arc::clone(&calls),
     });
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, stream_runtime());
     let input =
       ToolProjectionInput::new(tool_call(), INVOICE_TOOL, tool_version());
 
@@ -2163,7 +2187,7 @@ mod tests {
     let registry = workflow_registry(RedisInvoiceTool {
       calls: Arc::clone(&calls),
     });
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, stream_runtime());
     let input = ToolMaterializeInput::new(
       tool_call(),
       INVOICE_TOOL,
@@ -2172,7 +2196,7 @@ mod tests {
     );
 
     let output = control
-      .materialize(&input)
+      .materialize(&input, &activity_context())
       .await
       .expect("materialization succeeds");
     assert_eq!(output.status(), ToolResultStatus::Success);
@@ -2200,7 +2224,7 @@ mod tests {
     assert_eq!(stored.content(), expected_report);
     assert!(stored.content().len() > DEFAULT_COMPRESS_BLOCKING_THRESHOLD);
     let retry = control
-      .materialize(&input)
+      .materialize(&input, &activity_context())
       .await
       .expect("retry reads stored status");
     assert_eq!(retry.status(), ToolResultStatus::Success);

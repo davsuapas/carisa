@@ -2,10 +2,13 @@
 //!
 //! Platform and agent builders configure optional tool defaults through
 //! [`ToolConfig`]. Each level only overrides the properties it sets, so the
-//! effective value of `timeout`, `max_output`, and `retries` is resolved
-//! property by property in the order tool → agent → platform → built-in
-//! default (`5s`, `8KiB`, `3`). A non-idempotent activity tool always resolves
-//! one attempt regardless of inherited defaults.
+//! effective value of `timeout`, `total_timeout`, `heartbeat`, `max_output`,
+//! and `retries` is resolved property by property in the order tool → agent →
+//! platform → built-in default (`5s`, `timeout × attempts`,
+//! `min(30 s, 80 % timeout)`, `8KiB`, `3`). A non-idempotent activity tool
+//! always resolves one attempt regardless of inherited defaults. The derived
+//! heartbeat is computed after resolving the timeout, and resolved tools
+//! validate `0 < heartbeat < timeout` and `total_timeout >= timeout`.
 //!
 //! Durations use a positive integer with `ms`, `s`, `m`, or `h`; sizes use a
 //! positive integer with `B`, `KiB`, or `MiB`. Units are case-sensitive and
@@ -68,6 +71,10 @@ pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_TOOL_MAX_OUTPUT: usize = 8 * 1024;
 /// Effective retry budget used when no level declares one.
 pub(crate) const DEFAULT_TOOL_RETRIES: u32 = 3;
+/// Upper bound for the derived default heartbeat interval.
+const DEFAULT_TOOL_MAX_HEARTBEAT: Duration = Duration::from_secs(30);
+/// Derived heartbeat fraction of the effective timeout: 80 %.
+const DEFAULT_TOOL_HEARTBEAT_PERCENT: u32 = 80;
 
 /// What happens to later tool calls when a barrier fails.
 #[derive(
@@ -99,6 +106,8 @@ pub enum ToolFailurePolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct ToolConfig {
   timeout: Option<String>,
+  total_timeout: Option<String>,
+  heartbeat: Option<String>,
   max_output: Option<String>,
   retries: Option<u32>,
 }
@@ -114,6 +123,31 @@ impl ToolConfig {
   #[must_use]
   pub fn timeout(mut self, value: impl Into<String>) -> Self {
     self.timeout = Some(value.into());
+    self
+  }
+
+  /// Sets the total timeout covering every attempt for tools at this level.
+  ///
+  /// Accepted values are a positive integer followed by a unit:
+  /// `ms` (milliseconds), `s` (seconds), `m` (minutes), or `h` (hours).
+  /// When omitted, the effective total timeout is the per-attempt timeout
+  /// multiplied by the effective attempt budget. The value is validated by
+  /// [`Self::build`].
+  #[must_use]
+  pub fn total_timeout(mut self, value: impl Into<String>) -> Self {
+    self.total_timeout = Some(value.into());
+    self
+  }
+
+  /// Sets the heartbeat interval for tools at this level.
+  ///
+  /// Accepted values are a positive integer followed by a unit:
+  /// `ms` (milliseconds), `s` (seconds), `m` (minutes), or `h` (hours).
+  /// When omitted, the effective heartbeat is `min(30 s, 80 % of the
+  /// effective timeout)`. The value is validated by [`Self::build`].
+  #[must_use]
+  pub fn heartbeat(mut self, value: impl Into<String>) -> Self {
+    self.heartbeat = Some(value.into());
     self
   }
 
@@ -154,6 +188,8 @@ impl ToolConfig {
   /// Validates every configured property.
   pub(crate) fn validate(&self) -> Result<(), ToolConfigError> {
     self.timeout_value()?;
+    self.total_timeout_value()?;
+    self.heartbeat_value()?;
     self.max_output_value()?;
     self.retries_value()?;
     Ok(())
@@ -168,6 +204,38 @@ impl ToolConfig {
       .as_deref()
       .map(|value| {
         parse_duration(value).map_err(|message| ToolConfigError::Timeout {
+          value: value.to_owned(),
+          message,
+        })
+      })
+      .transpose()
+  }
+
+  /// Returns the parsed total timeout, when configured.
+  pub(crate) fn total_timeout_value(
+    &self,
+  ) -> Result<Option<Duration>, ToolConfigError> {
+    self
+      .total_timeout
+      .as_deref()
+      .map(|value| {
+        parse_duration(value).map_err(|message| ToolConfigError::TotalTimeout {
+          value: value.to_owned(),
+          message,
+        })
+      })
+      .transpose()
+  }
+
+  /// Returns the parsed heartbeat interval, when configured.
+  pub(crate) fn heartbeat_value(
+    &self,
+  ) -> Result<Option<Duration>, ToolConfigError> {
+    self
+      .heartbeat
+      .as_deref()
+      .map(|value| {
+        parse_duration(value).map_err(|message| ToolConfigError::Heartbeat {
           value: value.to_owned(),
           message,
         })
@@ -218,6 +286,22 @@ pub enum ToolConfigError {
     /// Why the value was rejected.
     message: &'static str,
   },
+  /// The configured total timeout has an invalid format or range.
+  #[error("invalid tool total_timeout `{value}`: {message}")]
+  TotalTimeout {
+    /// The rejected value.
+    value: String,
+    /// Why the value was rejected.
+    message: &'static str,
+  },
+  /// The configured heartbeat has an invalid format or range.
+  #[error("invalid tool heartbeat `{value}`: {message}")]
+  Heartbeat {
+    /// The rejected value.
+    value: String,
+    /// Why the value was rejected.
+    message: &'static str,
+  },
   /// The configured max-output size has an invalid format or range.
   #[error("invalid tool max_output `{value}`: {message}")]
   MaxOutput {
@@ -232,6 +316,11 @@ pub enum ToolConfigError {
     /// The rejected value.
     value: u32,
   },
+  /// The timeout multiplied by retries overflowed the duration range.
+  #[error(
+    "invalid tool total_timeout: timeout multiplied by retries overflows"
+  )]
+  TotalTimeoutOverflow,
 }
 
 /// Effective values resolved for one tool in one agent snapshot.
@@ -297,6 +386,22 @@ pub(crate) fn resolve_tool_settings(
     .map(ToolConfig::timeout_value)
     .transpose()?
     .flatten();
+  let agent_total_timeout = agent
+    .map(ToolConfig::total_timeout_value)
+    .transpose()?
+    .flatten();
+  let platform_total_timeout = platform
+    .map(ToolConfig::total_timeout_value)
+    .transpose()?
+    .flatten();
+  let agent_heartbeat = agent
+    .map(ToolConfig::heartbeat_value)
+    .transpose()?
+    .flatten();
+  let platform_heartbeat = platform
+    .map(ToolConfig::heartbeat_value)
+    .transpose()?
+    .flatten();
   let agent_max_output = agent
     .map(ToolConfig::max_output_value)
     .transpose()?
@@ -318,22 +423,16 @@ pub(crate) fn resolve_tool_settings(
     .or(platform_max_output)
     .unwrap_or(DEFAULT_TOOL_MAX_OUTPUT);
 
-  if metadata.kind() == ToolKind::Workflow {
-    return Ok(ResolvedToolSettings {
-      timeout: None,
-      total_timeout: None,
-      heartbeat: None,
-      max_output,
-      retries: None,
-    });
-  }
-
   let timeout = metadata
     .timeout()
     .or(agent_timeout)
     .or(platform_timeout)
     .unwrap_or(DEFAULT_TOOL_TIMEOUT);
-  let retries = if metadata.idempotency() == Some(Idempotency::None) {
+  let retries = if metadata.kind() == ToolKind::Workflow {
+    agent_retries
+      .or(platform_retries)
+      .unwrap_or(DEFAULT_TOOL_RETRIES)
+  } else if metadata.idempotency() == Some(Idempotency::None) {
     1
   } else {
     metadata
@@ -342,14 +441,38 @@ pub(crate) fn resolve_tool_settings(
       .or(platform_retries)
       .unwrap_or(DEFAULT_TOOL_RETRIES)
   };
+  let total_timeout = if let Some(total_timeout) = metadata
+    .total_timeout()
+    .or(agent_total_timeout)
+    .or(platform_total_timeout)
+  {
+    total_timeout
+  } else {
+    timeout
+      .checked_mul(retries.max(1))
+      .ok_or(ToolConfigError::TotalTimeoutOverflow)?
+  };
+  let heartbeat = metadata
+    .heartbeat()
+    .or(agent_heartbeat)
+    .or(platform_heartbeat)
+    .unwrap_or_else(|| derived_heartbeat(timeout));
 
   Ok(ResolvedToolSettings {
     timeout: Some(timeout),
-    total_timeout: metadata.total_timeout(),
-    heartbeat: metadata.heartbeat(),
+    total_timeout: Some(total_timeout),
+    heartbeat: Some(heartbeat),
     max_output,
     retries: Some(retries),
   })
+}
+
+/// Derives the default heartbeat from the effective timeout.
+fn derived_heartbeat(timeout: Duration) -> Duration {
+  let fraction = Duration::from_secs_f64(
+    timeout.as_secs_f64() * f64::from(DEFAULT_TOOL_HEARTBEAT_PERCENT) / 100.0,
+  );
+  fraction.min(DEFAULT_TOOL_MAX_HEARTBEAT)
 }
 
 /// Parses a positive duration with a `ms`, `s`, `m`, or `h` unit.
@@ -710,8 +833,8 @@ mod tests {
       resolve_tool_settings(&metadata, Some(&agent), Some(&platform))
         .expect("settings resolve");
 
-    assert_eq!(resolved.timeout(), None);
-    assert_eq!(resolved.retries(), None);
+    assert_eq!(resolved.timeout(), Some(Duration::from_secs(2)));
+    assert_eq!(resolved.retries(), Some(2));
     assert_eq!(resolved.max_output(), 4 * 1024);
   }
 
@@ -749,5 +872,91 @@ mod tests {
     assert_eq!(resolved.timeout(), Some(Duration::from_secs(2)));
     assert_eq!(resolved.total_timeout(), Some(Duration::from_secs(30)));
     assert_eq!(resolved.heartbeat(), Some(Duration::from_secs(2)));
+  }
+  #[test]
+  fn settings_cascade_derives_default_heartbeat_and_total_timeout() {
+    let metadata = activity_metadata(None, None, None);
+
+    let resolved =
+      resolve_tool_settings(&metadata, None, None).expect("defaults resolve");
+
+    assert_eq!(resolved.timeout(), Some(Duration::from_secs(5)));
+    assert_eq!(resolved.total_timeout(), Some(Duration::from_secs(15)));
+    assert_eq!(resolved.heartbeat(), Some(Duration::from_secs(4)));
+    assert_eq!(resolved.retries(), Some(3));
+  }
+
+  #[test]
+  fn derived_heartbeat_caps_at_thirty_seconds() {
+    let metadata = activity_metadata(None, None, None);
+    let platform = ToolConfig::default()
+      .timeout("100s")
+      .build()
+      .expect("config valid");
+
+    let resolved = resolve_tool_settings(&metadata, None, Some(&platform))
+      .expect("settings resolve");
+
+    assert_eq!(resolved.timeout(), Some(Duration::from_secs(100)));
+    assert_eq!(resolved.heartbeat(), Some(Duration::from_secs(30)));
+  }
+
+  #[test]
+  fn heartbeat_and_total_timeout_follow_the_level_cascade() {
+    let metadata = ToolMetadata::new(ToolMetadataInput {
+      kind: ToolKind::Activity,
+      version: Version::parse("1.0.0").expect("valid version"),
+      idempotency: Some(Idempotency::Natural),
+      concurrency: Some(ConcurrencySpec::Static(Concurrency::Safe)),
+      timeout: None,
+      total_timeout: Some(Duration::from_secs(10)),
+      heartbeat: Some(Duration::from_millis(250)),
+      retries: None,
+      max_output: None,
+    })
+    .expect("metadata valid");
+    let agent = ToolConfig::default()
+      .total_timeout("20s")
+      .heartbeat("2s")
+      .timeout("4s")
+      .build()
+      .expect("config valid");
+    let platform = ToolConfig::default()
+      .total_timeout("30s")
+      .heartbeat("5s")
+      .timeout("10s")
+      .build()
+      .expect("config valid");
+
+    let resolved =
+      resolve_tool_settings(&metadata, Some(&agent), Some(&platform))
+        .expect("settings resolve");
+
+    assert_eq!(resolved.timeout(), Some(Duration::from_secs(4)));
+    assert_eq!(resolved.total_timeout(), Some(Duration::from_secs(10)));
+    assert_eq!(resolved.heartbeat(), Some(Duration::from_millis(250)));
+
+    let metadata = activity_metadata(None, None, None);
+    let resolved =
+      resolve_tool_settings(&metadata, Some(&agent), Some(&platform))
+        .expect("settings resolve");
+    assert_eq!(resolved.timeout(), Some(Duration::from_secs(4)));
+    assert_eq!(resolved.total_timeout(), Some(Duration::from_secs(20)));
+    assert_eq!(resolved.heartbeat(), Some(Duration::from_secs(2)));
+  }
+
+  #[test]
+  fn tool_config_validates_heartbeat_and_total_timeout_strings() {
+    for config in [
+      ToolConfig::default().heartbeat("bad"),
+      ToolConfig::default().total_timeout("bad"),
+    ] {
+      let error = config.build().expect_err("malformed duration is invalid");
+      let rendered = error.to_string();
+      assert!(
+        rendered.contains("heartbeat") || rendered.contains("total_timeout"),
+        "{rendered}"
+      );
+    }
   }
 }

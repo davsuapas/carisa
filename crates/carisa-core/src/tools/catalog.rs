@@ -91,6 +91,14 @@ pub(crate) enum CatalogError {
   /// A configured tool property is malformed.
   #[error(transparent)]
   Settings(#[from] ToolConfigError),
+  /// A resolved tool setting failed cross-field validation at a stable path.
+  #[error("invalid tool setting `{path}`: {message}")]
+  InvalidSetting {
+    /// Stable path of the offending setting.
+    path: String,
+    /// Why the value was rejected.
+    message: &'static str,
+  },
 }
 
 /// Builds a minimal snapshot tool for unit tests of journal projection.
@@ -408,7 +416,10 @@ pub(crate) struct ToolCatalog {
 )]
 #[cfg_attr(
   test,
-  expect(dead_code, reason = "test builds do not exercise every catalog accessor")
+  expect(
+    dead_code,
+    reason = "test builds do not exercise every catalog accessor"
+  )
 )]
 impl ToolCatalog {
   /// Resolves declarations and effective settings for one agent.
@@ -467,6 +478,7 @@ impl ToolCatalog {
         agent.tool_config(),
         platform_config,
       )?;
+      validate_tool_settings(&name, &settings)?;
       let GroupedTool {
         descriptor,
         declarations,
@@ -530,6 +542,44 @@ impl ToolCatalog {
 struct GroupedTool {
   descriptor: ToolDescriptor,
   declarations: Vec<DeclarationOrigin>,
+}
+
+/// Resolves and validates one tool with optional agent/platform configs.
+pub(crate) fn validate_tool_settings_for(
+  name: &str,
+  metadata: &ToolMetadata,
+  agent: Option<&ToolConfig>,
+  platform: Option<&ToolConfig>,
+) -> Result<(), CatalogError> {
+  let settings = resolve_tool_settings(metadata, agent, platform)?;
+  validate_tool_settings(name, &settings)
+}
+
+/// Validates resolved cross-field limits with stable tool setting paths.
+pub(crate) fn validate_tool_settings(
+  name: &str,
+  settings: &ResolvedToolSettings,
+) -> Result<(), CatalogError> {
+  let (Some(timeout), Some(heartbeat), Some(total_timeout)) = (
+    settings.timeout(),
+    settings.heartbeat(),
+    settings.total_timeout(),
+  ) else {
+    return Ok(());
+  };
+  if heartbeat.is_zero() || heartbeat >= timeout {
+    return Err(CatalogError::InvalidSetting {
+      path: format!("tools.{name}.heartbeat"),
+      message: "must be positive and less than the tool timeout",
+    });
+  }
+  if total_timeout < timeout {
+    return Err(CatalogError::InvalidSetting {
+      path: format!("tools.{name}.total_timeout"),
+      message: "must be at least the tool timeout",
+    });
+  }
+  Ok(())
 }
 
 const fn snapshot_tool(

@@ -21,15 +21,20 @@
             this crate-private module"
 )]
 
+use std::sync::Arc;
+
+use crate::tools::descriptor::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::executor::{ToolFinalizationReason, ToolStatusOutput};
 use super::{
-  ToolActivityError, ToolCallReference, append_result, resolve_tool,
+  ToolActivityContext, ToolActivityError, ToolCallReference, append_result,
+  resolve_tool, tool_context, with_tool_heartbeat,
 };
 use crate::{
   memory::session::LogStorage,
+  stream::StreamRuntime,
   tools::{
     definition::DECISION_MAX_BYTES,
     metadata::ToolKind,
@@ -42,15 +47,21 @@ use crate::{
 pub(crate) struct ToolControl<'a> {
   storage: &'a dyn LogStorage,
   registry: &'a ToolRegistry,
+  runtime: StreamRuntime,
 }
 
 impl<'a> ToolControl<'a> {
-  /// Builds the control executor over worker storage and the registry.
+  /// Builds the control executor over storage, registry, and channel runtime.
   pub(crate) const fn new(
     storage: &'a dyn LogStorage,
     registry: &'a ToolRegistry,
+    runtime: StreamRuntime,
   ) -> Self {
-    Self { storage, registry }
+    Self {
+      storage,
+      registry,
+      runtime,
+    }
   }
 
   /// Reads and validates the bounded projection of one workflow tool call.
@@ -109,6 +120,7 @@ impl<'a> ToolControl<'a> {
   pub(crate) async fn materialize(
     &self,
     input: &ToolMaterializeInput,
+    activity: &ToolActivityContext,
   ) -> Result<ToolStatusOutput, ToolActivityError> {
     let call = input.call();
     if let CallRecordState::Terminal(result) = store::call_state(
@@ -170,46 +182,65 @@ impl<'a> ToolControl<'a> {
       .await;
     }
 
-    match tool.materialize(stored.arguments(), input.decision()).await {
-      Ok(ToolInvocationOutcome::Success(content)) => {
-        let result = ToolCallResult::new(
-          call.message_id(),
-          call.call_id(),
-          ToolResultStatus::Success,
-          content,
-        );
-        append_result(self.storage, call, result).await
-      }
-      Ok(ToolInvocationOutcome::SemanticError(content)) => {
-        let result = ToolCallResult::new(
-          call.message_id(),
-          call.call_id(),
-          ToolResultStatus::Error,
-          content,
-        );
-        append_result(self.storage, call, result).await
-      }
-      Ok(ToolInvocationOutcome::Infrastructure(error)) => Err(
-        ToolActivityError::retryable("tool_infrastructure", error.to_string()),
-      ),
-      Err(InvocationError::Argument(_)) => {
-        store_semantic_error(
-          self.storage,
-          call,
-          ToolFinalizationReason::InvalidArguments,
-        )
-        .await
-      }
-      Err(InvocationError::Decision(_)) => {
-        store_semantic_error(
-          self.storage,
-          call,
-          ToolFinalizationReason::ToolFailed,
-        )
-        .await
-      }
-      Err(error) => Err(ToolActivityError::from_invocation(error)),
+    let tool_context = tool_context(
+      call,
+      &self.runtime,
+      activity,
+      super::options::CONTROL_START_TO_CLOSE,
+    );
+    let result = with_tool_heartbeat(
+      tool.materialize(&tool_context, stored.arguments(), input.decision()),
+      Arc::clone(activity.heartbeat()),
+    )
+    .await
+    .map_err(|error| {
+      ToolActivityError::retryable("tool_infrastructure", error.to_string())
+    })?;
+    finish_materialization(self.storage, call, result).await
+  }
+}
+
+/// Stores a materialization outcome or maps its failure to a stable error.
+async fn finish_materialization(
+  storage: &dyn LogStorage,
+  call: &ToolCallReference,
+  result: Result<ToolInvocationOutcome, InvocationError>,
+) -> Result<ToolStatusOutput, ToolActivityError> {
+  match result {
+    Ok(ToolInvocationOutcome::Success(content)) => {
+      let result = ToolCallResult::new(
+        call.message_id(),
+        call.call_id(),
+        ToolResultStatus::Success,
+        content,
+      );
+      append_result(storage, call, result).await
     }
+    Ok(ToolInvocationOutcome::SemanticError(content)) => {
+      let result = ToolCallResult::new(
+        call.message_id(),
+        call.call_id(),
+        ToolResultStatus::Error,
+        content,
+      );
+      append_result(storage, call, result).await
+    }
+    Ok(ToolInvocationOutcome::Infrastructure(error)) => Err(
+      ToolActivityError::retryable("tool_infrastructure", error.to_string()),
+    ),
+    Err(InvocationError::Argument(_)) => {
+      store_semantic_error(
+        storage,
+        call,
+        ToolFinalizationReason::InvalidArguments,
+      )
+      .await
+    }
+    Err(InvocationError::Decision(_)) => {
+      store_semantic_error(storage, call, ToolFinalizationReason::ToolFailed)
+        .await
+    }
+    Err(error) => Err(ToolActivityError::from_invocation(error)),
   }
 }
 
@@ -239,7 +270,7 @@ async fn store_semantic_error(
 pub struct ToolProjectionInput {
   call: ToolCallReference,
   tool_name: String,
-  tool_version: super::Version,
+  tool_version: Version,
 }
 
 impl ToolProjectionInput {
@@ -247,7 +278,7 @@ impl ToolProjectionInput {
   pub(crate) fn new(
     call: ToolCallReference,
     tool_name: impl Into<String>,
-    tool_version: super::Version,
+    tool_version: Version,
   ) -> Self {
     Self {
       call,
@@ -267,7 +298,7 @@ impl ToolProjectionInput {
   }
 
   /// Returns the tool version frozen in the run snapshot.
-  pub(crate) const fn tool_version(&self) -> super::Version {
+  pub(crate) const fn tool_version(&self) -> Version {
     self.tool_version
   }
 }
@@ -311,7 +342,7 @@ impl ToolProjectionOutput {
 pub struct ToolMaterializeInput {
   call: ToolCallReference,
   tool_name: String,
-  tool_version: super::Version,
+  tool_version: Version,
   decision: Value,
 }
 
@@ -320,7 +351,7 @@ impl ToolMaterializeInput {
   pub(crate) fn new(
     call: ToolCallReference,
     tool_name: impl Into<String>,
-    tool_version: super::Version,
+    tool_version: Version,
     decision: Value,
   ) -> Self {
     Self {
@@ -342,7 +373,7 @@ impl ToolMaterializeInput {
   }
 
   /// Returns the tool version frozen in the run snapshot.
-  pub(crate) const fn tool_version(&self) -> super::Version {
+  pub(crate) const fn tool_version(&self) -> Version {
     self.tool_version
   }
 
@@ -354,11 +385,9 @@ impl ToolMaterializeInput {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-  };
+  use std::sync::atomic::{AtomicUsize, Ordering};
 
+  use async_trait::async_trait;
   use rig_core::completion::Message;
   use rig_core::completion::message::{
     AssistantContent, AssistantMessage, ToolCall, ToolFunction, ToolName,
@@ -372,8 +401,8 @@ mod tests {
   use crate::{
     memory::session::{LogMessage, inmemory::InMemoryLogStorage},
     tools::{
-      ToolFailure, WorkflowTool, definition::PROJECTION_MAX_BYTES,
-      descriptor::Version, registry::workflow_pending, workflow_tool,
+      ToolContext, ToolFailure, WorkflowTool, definition::PROJECTION_MAX_BYTES,
+      registry::workflow_pending, workflow_tool,
     },
   };
 
@@ -431,6 +460,7 @@ mod tests {
 
     fn materialize(
       &self,
+      _ctx: &ToolContext,
       args: InvoiceArgs,
       decision: InvoiceDecision,
     ) -> impl Future<Output = Result<InvoiceReport, ToolFailure<InvoiceError>>> + Send
@@ -443,6 +473,23 @@ mod tests {
         payload: args.lines.join(","),
       }))
     }
+  }
+
+  fn runtime() -> crate::stream::StreamRuntime {
+    crate::stream::StreamRuntime::test_runtime()
+  }
+
+  fn activity_context() -> ToolActivityContext {
+    struct NoopHeartbeat;
+    #[async_trait]
+    impl super::super::ToolHeartbeat for NoopHeartbeat {
+      async fn beat(
+        &self,
+      ) -> Result<(), crate::tools::ToolInfrastructureError> {
+        Ok(())
+      }
+    }
+    ToolActivityContext::new(Arc::new(NoopHeartbeat), 1, None)
   }
 
   fn registry() -> ToolRegistry {
@@ -514,7 +561,7 @@ mod tests {
     )
     .await;
     let registry = registry();
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, runtime());
     let input = input_projection();
     let serialized_input =
       serde_json::to_value(&input).expect("input serializes");
@@ -550,7 +597,7 @@ mod tests {
     let oversized = "x".repeat(PROJECTION_MAX_BYTES + 1);
     let storage = storage_with_invoice(&oversized, &[], "hidden").await;
     let registry = registry();
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, runtime());
 
     let output = control
       .read_projection(&input_projection())
@@ -572,7 +619,7 @@ mod tests {
     let lines = vec!["payload-segment".to_owned(); 600];
     let storage = storage_with_invoice("VIP-7", &lines, "hidden").await;
     let registry = registry();
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, runtime());
     let decision = json!({"requires_approval": true});
     let input = input_materialize(decision.clone());
     let serialized_input =
@@ -582,7 +629,7 @@ mod tests {
     assert!(!rendered_input.contains("hidden"));
 
     let output = control
-      .materialize(&input)
+      .materialize(&input, &activity_context())
       .await
       .expect("materialization succeeds");
 
@@ -623,15 +670,15 @@ mod tests {
     registry.finalize().expect("registry builds");
     let storage =
       storage_with_invoice("INV-2", &["line".to_owned()], "hidden").await;
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, runtime());
     let input = input_materialize(json!({"requires_approval": false}));
 
     let first = control
-      .materialize(&input)
+      .materialize(&input, &activity_context())
       .await
       .expect("first materialization succeeds");
     let second = control
-      .materialize(&input)
+      .materialize(&input, &activity_context())
       .await
       .expect("retry returns the stored result");
 
@@ -669,7 +716,7 @@ mod tests {
     registry.finalize().expect("registry builds");
     let storage =
       storage_with_invoice("INV-3", &["line".to_owned()], "hidden").await;
-    let control = ToolControl::new(&storage, &registry);
+    let control = ToolControl::new(&storage, &registry, runtime());
     let decision = if oversized {
       json!("x".repeat(DECISION_MAX_BYTES + 1))
     } else {
@@ -677,7 +724,7 @@ mod tests {
     };
 
     let output = control
-      .materialize(&input_materialize(decision))
+      .materialize(&input_materialize(decision), &activity_context())
       .await
       .expect("contract violation becomes a semantic result");
 
@@ -692,5 +739,115 @@ mod tests {
     };
     assert_eq!(result.status(), ToolResultStatus::Error);
     assert_eq!(result.content(), expected_reason.content());
+  }
+  struct EmittingWorkflowTool;
+
+  #[workflow_tool(
+    name = "emit_review",
+    version = "1.0.0",
+    description = "Emit while materializing."
+  )]
+  impl WorkflowTool for EmittingWorkflowTool {
+    type Args = InvoiceArgs;
+    type View = InvoiceView;
+    type Decision = InvoiceDecision;
+    type Output = InvoiceReport;
+    type Error = crate::stream::EmitError;
+
+    fn decide(view: InvoiceView) -> InvoiceDecision {
+      InvoiceDecision {
+        requires_approval: view.invoice_id.starts_with("VIP-"),
+      }
+    }
+
+    fn materialize(
+      &self,
+      ctx: &ToolContext,
+      args: InvoiceArgs,
+      decision: InvoiceDecision,
+    ) -> impl Future<Output = Result<InvoiceReport, ToolFailure<Self::Error>>> + Send
+    {
+      let invoice_id = args.invoice_id;
+      let is_vip = decision.requires_approval;
+      async move {
+        ctx
+          .emitter()
+          .emit(
+            "tool.review",
+            serde_json::json!({ "invoice_id": invoice_id }),
+            crate::stream::EmitOptions::new(),
+          )
+          .await?;
+        Ok(InvoiceReport {
+          invoice_id,
+          requires_approval: is_vip,
+          payload: String::new(),
+        })
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn workflow_tool_materialize_emits_through_context() {
+    let sink = crate::stream::test_support::TestSink::confirming();
+    let shared: Arc<dyn crate::stream::MessageSink> = Arc::new(sink.clone());
+    let runtime = StreamRuntime::new(
+      shared,
+      crate::stream::retry::ResolvedStreamConfig::default(),
+    );
+    let mut registry = ToolRegistry::new();
+    registry.push_pending(workflow_pending(EmittingWorkflowTool));
+    registry.finalize().expect("registry builds");
+    let storage = InMemoryLogStorage::new();
+    let tool_call = ToolCall::from_wire(
+      CALL_ID,
+      ToolFunction::new(
+        ToolName::new("emit_review").expect("tool name"),
+        json!({
+          "invoice_id": "INV-9",
+          "lines": ["line"],
+          "secret": "hidden",
+        }),
+      ),
+    );
+    storage
+      .append(
+        "agent",
+        "session",
+        vec![
+          LogMessage::new_with_id(
+            "agent",
+            "session",
+            Message::Assistant(AssistantMessage::new(vec![
+              AssistantContent::ToolCall(tool_call),
+            ])),
+            MESSAGE_ID,
+          )
+          .into(),
+        ],
+      )
+      .await
+      .expect("assistant message appends");
+    let control = ToolControl::new(&storage, &registry, runtime);
+    let input = ToolMaterializeInput::new(
+      call(),
+      "emit_review",
+      version(),
+      json!({"requires_approval": true}),
+    );
+
+    let output = control
+      .materialize(&input, &activity_context())
+      .await
+      .expect("materialization succeeds");
+
+    assert_eq!(output.status(), ToolResultStatus::Success);
+    let received = sink.received();
+    let envelope = received
+      .iter()
+      .find(|envelope| envelope.kind() == "tool.review")
+      .expect("tool emitted a message");
+    assert_eq!(envelope.source().agent_id(), "agent");
+    assert_eq!(envelope.source().session_id(), "session");
   }
 }

@@ -3,11 +3,34 @@
 //! The workflow is deterministic: it only forwards the values it received in
 //! [`AgentLoopInput`] and executes activities. The loop itself is a state
 //! machine ([`AgentLoopMachine`]) whose pure transition is applied to the
-//! result of each activity. Message IDs use Temporal's workflow time and
-//! random generator, with a workflow-state monotonic ULID cursor; they never
-//! use wall-clock time or process randomness. `agent_id`, `session_id`, the
-//! schedules, retry defaults, and turn limit were computed once by
+//! result of each activity. Message IDs and workflow emission positions share
+//! one monotonic ULID cursor fed by Temporal's workflow time and random
+//! generator; they never use wall-clock time or process randomness.
+//! `agent_id`, `session_id`, the schedules, retry defaults, turn limit, stream
+//! configuration, and publish settings were computed once by
 //! [`AgentPlatform::run`] and are recorded in Event History.
+//!
+//! # Workflow emissions and system events
+//!
+//! A workflow-decided complete message is built here as an immutable
+//! [`Envelope`](crate::stream::Envelope) with its replay-safe time, logical
+//! position, and deterministic `event_id`. The workflow does not perform I/O,
+//! does not hold a sink, and does not construct a sink-backed
+//! [`Emitter`](crate::stream::Emitter): it decides the whole message and uses
+//! the same monotonic ULID cursor as message identifiers for the emission
+//! position. The publishing activity receives that decided envelope plus the
+//! validated retry policy snapshot and resolved per-kind window; it only
+//! applies the effective window, retries, and heartbeat against the worker
+//! sink, and never serializes the body or calculates identity. A replay
+//! reuses the recorded activity result and does not execute a completed
+//! emission again. An `EmitError` becomes a non-retryable activity failure so
+//! Temporal does not extend the window. System-event failures are logged with
+//! correlation metadata and classification only, without the body, and the
+//! loop continues; no concrete system events are defined in this delivery.
+//! See the emitter guide on [`Emitter`](crate::stream::Emitter) for
+//! configuration, the effective window, heartbeat behavior, deterministic
+//! identifiers, and errors; the workflow example there is compile-checked by
+//! the workflow tests.
 //!
 //! # History contract
 //!
@@ -183,11 +206,17 @@ use crate::{
     platform::AgentPlatform,
     runtime_config::{
       ActivitySchedule, DEFAULT_MAX_TURNS, IdConflictPolicy, LlmSettings,
-      ResolvedRetry, RetryConfig, WorkflowConfig, resolve_retry,
+      PublishSettings, ResolvedPublishSettings, ResolvedRetry, RetryConfig,
+      WorkflowConfig, resolve_llm_retry, resolve_publish, resolve_retry,
     },
   },
   identity::{AgentId, SessionId, generate_id, next_ulid},
   memory::session::{Etiqueta, LogStorage},
+  stream::{
+    EmitOptions, PublishEnvelopeInput, RetryPolicySnapshot, StreamConfig,
+    activity::EmitActivities, build_complete_envelope, identity::Position,
+    retry::ResolvedStreamConfig,
+  },
   tools::{
     Concurrency, ConcurrencySpec, ToolKind,
     activities::{
@@ -230,6 +259,12 @@ pub struct AgentLoopInput {
   /// descriptions, arguments, or results, so the Event History stays small.
   #[serde(default)]
   tools: ToolSnapshot,
+  /// Configured stream snapshot recorded at workflow start.
+  #[serde(default)]
+  stream: StreamConfig,
+  /// Platform publish activity settings snapshot.
+  #[serde(default)]
+  publish: PublishSettings,
 }
 
 /// Turn limit an old workflow input falls back to.
@@ -255,12 +290,26 @@ impl AgentLoopInput {
       max_turns,
       default_retry,
       tools: ToolSnapshot::default(),
+      stream: StreamConfig::default(),
+      publish: PublishSettings::default(),
     }
   }
 
   /// Attaches the immutable tool snapshot.
   pub(crate) fn with_tools(mut self, tools: ToolSnapshot) -> Self {
     self.tools = tools;
+    self
+  }
+
+  /// Attaches the stream configuration snapshot.
+  pub(crate) fn with_stream(mut self, stream: StreamConfig) -> Self {
+    self.stream = stream;
+    self
+  }
+
+  /// Attaches the publish activity settings snapshot.
+  pub(crate) const fn with_publish(mut self, publish: PublishSettings) -> Self {
+    self.publish = publish;
     self
   }
 }
@@ -280,12 +329,33 @@ struct AgentLoopRuntime {
   preamble_schedule: ActivitySchedule,
   llm: LlmSettings,
   default_retry: RetryConfig,
-  message_ids: WorkflowMessageIdGenerator,
+  ids: WorkflowIdGenerator,
   tools: ToolSnapshot,
+  #[cfg_attr(
+    not(test),
+    expect(
+      dead_code,
+      reason = "system-event publishing is only exercised by tests until \
+                concrete system events exist"
+    )
+  )]
+  resolved_stream: ResolvedStreamConfig,
+  #[cfg_attr(
+    not(test),
+    expect(
+      dead_code,
+      reason = "publish activity settings are consumed by the system-event \
+                hook, exercised by tests in this delivery"
+    )
+  )]
+  publish: ResolvedPublishSettings,
 }
 
 impl AgentLoopRuntime {
-  fn new(input: AgentLoopInput, run_id: String) -> Self {
+  fn new(
+    input: AgentLoopInput,
+    run_id: String,
+  ) -> Result<Self, ApplicationFailure> {
     let AgentLoopInput {
       agent_id,
       session_id,
@@ -294,17 +364,31 @@ impl AgentLoopRuntime {
       max_turns,
       default_retry,
       tools,
+      stream,
+      publish,
     } = input;
+    let resolved_stream =
+      ResolvedStreamConfig::from_config(&stream).map_err(|error| {
+        ApplicationFailure::new(format!(
+          "invalid stream.{}: {}",
+          error.field, error.message
+        ))
+      })?;
+    let publish =
+      resolve_publish(&publish, resolved_stream.max_window(), &default_retry)
+        .map_err(|error| ApplicationFailure::new(error.to_string()))?;
     let machine =
       AgentLoopMachine::new(agent_id, session_id, run_id, 0, max_turns);
-    Self {
+    Ok(Self {
       machine,
       preamble_schedule,
       llm,
       default_retry,
-      message_ids: WorkflowMessageIdGenerator::default(),
+      ids: WorkflowIdGenerator::default(),
       tools,
-    }
+      resolved_stream,
+      publish,
+    })
   }
 }
 
@@ -332,14 +416,18 @@ impl AgentLoop {
   }
 }
 
-/// Monotonic ULID state shared by every message stored by this workflow.
+/// Monotonic ULID state shared by every message and emission of this workflow.
+///
+/// Message IDs and workflow emission positions consume the same replay-safe
+/// sequence, so replay derives identical identifiers without a second
+/// generator.
 #[derive(Debug, Default)]
-struct WorkflowMessageIdGenerator {
+struct WorkflowIdGenerator {
   last: Option<Ulid>,
 }
 
-impl WorkflowMessageIdGenerator {
-  /// Generates and remembers the next message ID.
+impl WorkflowIdGenerator {
+  /// Generates and remembers the next workflow identifier.
   fn next(&mut self, now_ms: u64, entropy: u128) -> Option<String> {
     let id = next_ulid(self.last, now_ms, entropy)?;
     self.last = Some(id);
@@ -362,9 +450,11 @@ impl AgentLoop {
     input: AgentLoopInput,
   ) -> WorkflowResult<AgentLoopResult> {
     let run_id = ctx.run_id().to_owned();
-    ctx.state_mut(move |state| {
-      state.runtime = Some(AgentLoopRuntime::new(input, run_id));
-    });
+    ctx.state_mut(move |state| -> Result<(), ApplicationFailure> {
+      let runtime = AgentLoopRuntime::new(input, run_id)?;
+      state.runtime = Some(runtime);
+      Ok(())
+    })?;
     loop {
       let action = ctx.state_mut(|state| {
         let runtime = state.runtime_mut()?;
@@ -457,13 +547,13 @@ async fn call_llm(ctx: &mut WorkflowContext<AgentLoop>) -> WorkflowResult<()> {
       Duration::from_millis(runtime.llm.heartbeat_timeout_ms()),
     ))
   })?;
-  let max_attempts =
-    resolve_retry(schedule.retry(), &default_retry).maximum_attempts;
+  let resolved_retry = resolve_llm_retry(schedule.retry(), &default_retry);
+  let max_attempts = resolved_retry.maximum_attempts;
   let result = ctx
     .execute_activity(
       LlmActivities::call_llm,
       input,
-      activity_options(&schedule, &default_retry, Some(heartbeat)),
+      activity_options_for_retry(&schedule, &resolved_retry, Some(heartbeat)),
     )
     .await;
   let event = match result {
@@ -597,10 +687,10 @@ async fn execute_block(
   Ok(())
 }
 
-/// Generates a storage message ID from Temporal's replay-safe sources.
-fn next_workflow_message_id(
-  ctx: &mut WorkflowContext<AgentLoop>,
-) -> WorkflowResult<String> {
+/// Returns the replay-safe workflow time as Unix epoch milliseconds.
+fn workflow_time_ms(
+  ctx: &WorkflowContext<AgentLoop>,
+) -> Result<u64, ApplicationFailure> {
   let workflow_time = ctx.workflow_time().ok_or_else(|| {
     ApplicationFailure::new("Temporal workflow time is unavailable")
   })?;
@@ -608,18 +698,192 @@ fn next_workflow_message_id(
     .duration_since(UNIX_EPOCH)
     .map_err(|_| ApplicationFailure::new("workflow time predates Unix epoch"))?
     .as_millis();
-  let now_ms = u64::try_from(now_ms)
-    .map_err(|_| ApplicationFailure::new("workflow time exceeds ULID range"))?;
-  let entropy = ctx.random::<u128>();
+  u64::try_from(now_ms)
+    .map_err(|_| ApplicationFailure::new("workflow time exceeds ULID range"))
+}
 
+/// Generates one identifier from the shared replay-safe ULID sequence.
+fn next_workflow_id(
+  ctx: &mut WorkflowContext<AgentLoop>,
+) -> WorkflowResult<String> {
+  let now_ms = workflow_time_ms(ctx)?;
+  let entropy = ctx.random::<u128>();
   let id = ctx.state_mut(|state| {
     let runtime = state.runtime_mut()?;
-    runtime
-      .message_ids
-      .next(now_ms, entropy)
-      .ok_or_else(|| ApplicationFailure::new("message ID ULID space exhausted"))
+    runtime.ids.next(now_ms, entropy).ok_or_else(|| {
+      ApplicationFailure::new("workflow ID ULID space exhausted")
+    })
   })?;
   Ok(id)
+}
+
+/// Generates a storage message ID from Temporal's replay-safe sources.
+fn next_workflow_message_id(
+  ctx: &mut WorkflowContext<AgentLoop>,
+) -> WorkflowResult<String> {
+  next_workflow_id(ctx)
+}
+
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "system-event publishing is only exercised by tests until \
+              concrete system events exist"
+  )
+)]
+/// Builds the publishing input for one workflow-decided complete message.
+fn build_publish_input(
+  source: crate::stream::Source,
+  emission_id: String,
+  kind: &str,
+  body: serde_json::Value,
+  occurred_at: u64,
+  options: EmitOptions,
+  resolved_stream: &ResolvedStreamConfig,
+) -> PublishEnvelopeInput {
+  let position = Position::Workflow { emission_id };
+  let window = options
+    .window()
+    .unwrap_or_else(|| resolved_stream.window_for(kind));
+  let envelope = build_complete_envelope(
+    source,
+    &position,
+    kind,
+    body,
+    occurred_at,
+    options,
+  );
+  let policy = RetryPolicySnapshot::from_policy(resolved_stream.policy());
+  PublishEnvelopeInput::new(envelope, policy, window)
+}
+
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "system-event publishing is only exercised by tests until \
+              concrete system events exist"
+  )
+)]
+/// Builds Temporal options for the publishing activity.
+fn publish_activity_options(
+  publish: &ResolvedPublishSettings,
+) -> ActivityOptions {
+  let start_to_close = Duration::from_millis(publish.start_to_close_timeout_ms);
+  let close_timeouts = publish.schedule_to_close_timeout_ms.map_or(
+    ActivityCloseTimeouts::StartToClose(start_to_close),
+    |total| ActivityCloseTimeouts::ScheduleAndStartToClose {
+      schedule_to_close: Duration::from_millis(total),
+      start_to_close,
+    },
+  );
+
+  ActivityOptions::with_close_timeouts(close_timeouts)
+    .retry_policy(retry_policy(&publish.retry))
+    .maybe_heartbeat_timeout(Some(Duration::from_millis(
+      publish.heartbeat_timeout_ms,
+    )))
+    .build()
+}
+
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "system-event publishing is only exercised by tests until \
+              concrete system events exist"
+  )
+)]
+/// Records a failed system-event emission without its body and continues.
+fn handle_system_event_outcome(
+  agent_id: &str,
+  session_id: &str,
+  event_id: &str,
+  kind: &str,
+  failed: bool,
+) {
+  if failed {
+    log_system_event_failure(agent_id, session_id, event_id, kind);
+  }
+}
+
+#[cfg_attr(
+  not(test),
+  expect(
+    dead_code,
+    reason = "system-event publishing is only exercised by tests until \
+              concrete system events exist"
+  )
+)]
+/// Logs a system-event failure with correlation metadata only.
+fn log_system_event_failure(
+  agent_id: &str,
+  session_id: &str,
+  event_id: &str,
+  kind: &str,
+) {
+  tracing::error!(
+    agent_id,
+    session_id,
+    event_id,
+    kind,
+    classification = "publish_failed",
+    "system event emission failed"
+  );
+}
+
+/// Emits one system event through the publishing activity.
+///
+/// Builds the deterministic envelope from the shared workflow identifier
+/// cursor and replay-safe time, delegates delivery to the publishing activity
+/// with the resolved retry policy and window, and logs any failure without
+/// the body while the loop continues. There are no concrete system events in
+/// this delivery; this internal hook lets the loop and tests emit a decided
+/// message. See the emitter guide on [`Emitter`](crate::stream::Emitter).
+#[expect(
+  dead_code,
+  reason = "system-event publishing is an internal hook until concrete \
+            system events exist; tests exercise its pure helpers"
+)]
+async fn emit_system_event(
+  ctx: &mut WorkflowContext<AgentLoop>,
+  kind: &str,
+  body: serde_json::Value,
+  options: EmitOptions,
+) -> WorkflowResult<()> {
+  let emission_id = next_workflow_id(ctx)?;
+  let occurred_at = workflow_time_ms(ctx)?;
+  let (agent_id, session_id, input, publish_options) = ctx.state(|state| {
+    let runtime = state.runtime()?;
+    let agent_id = runtime.machine.agent_id().to_owned();
+    let session_id = runtime.machine.session_id().to_owned();
+    let source =
+      crate::stream::Source::new(agent_id.clone(), session_id.clone());
+    let input = build_publish_input(
+      source,
+      emission_id,
+      kind,
+      body,
+      occurred_at,
+      options,
+      &runtime.resolved_stream,
+    );
+    let publish_options = publish_activity_options(&runtime.publish);
+    Ok::<_, ApplicationFailure>((agent_id, session_id, input, publish_options))
+  })?;
+  let event_id = input.envelope().event_id().to_string();
+  let result = ctx
+    .execute_activity(EmitActivities::publish, input, publish_options)
+    .await;
+  handle_system_event_outcome(
+    &agent_id,
+    &session_id,
+    &event_id,
+    kind,
+    result.is_err(),
+  );
+  Ok(())
 }
 
 /// Applies `event` and traces the resulting transition unless replaying.
@@ -965,7 +1229,7 @@ impl AgentPlatform {
     agents: Vec<&Agent>,
   ) -> Result<Vec<StartedAgentLoop>, WorkflowError> {
     let config = self.runtime_config();
-    config.validate()?;
+    config.validate(self.max_stream_window())?;
 
     if agents.is_empty() {
       return Err(WorkflowError::invalid(
@@ -992,7 +1256,9 @@ impl AgentPlatform {
         max_turns,
         activities.default_retry().clone(),
       )
-      .with_tools(tools);
+      .with_tools(tools)
+      .with_stream(self.stream_config_snapshot())
+      .with_publish(activities.publish().clone());
       prepared.push((agent_id, session_id, input));
     }
 
@@ -1072,6 +1338,16 @@ fn activity_options(
   default_retry: &RetryConfig,
   heartbeat: Option<Duration>,
 ) -> ActivityOptions {
+  let retry = resolve_retry(schedule.retry(), default_retry);
+  activity_options_for_retry(schedule, &retry, heartbeat)
+}
+
+/// Builds activity options from an already resolved retry policy.
+fn activity_options_for_retry(
+  schedule: &ActivitySchedule,
+  retry: &ResolvedRetry,
+  heartbeat: Option<Duration>,
+) -> ActivityOptions {
   let start_to_close =
     Duration::from_millis(schedule.start_to_close_timeout_ms());
   let close_timeouts = schedule.schedule_to_close_timeout_ms().map_or_else(
@@ -1081,10 +1357,9 @@ fn activity_options(
       start_to_close,
     },
   );
-  let retry = resolve_retry(schedule.retry(), default_retry);
 
   ActivityOptions::with_close_timeouts(close_timeouts)
-    .retry_policy(retry_policy(&retry))
+    .retry_policy(retry_policy(retry))
     .maybe_heartbeat_timeout(heartbeat)
     .build()
 }
@@ -1144,7 +1419,8 @@ mod tests {
   use crate::agent::AgentBuilder;
   use crate::agent::llm::LlmTurnOutput;
   use crate::agent::runtime_config::{
-    ActivityScheduleBuilder, LlmSettingsBuilder, RetryConfigBuilder,
+    ActivityScheduleBuilder, LlmSettingsBuilder, PublishScheduleBuilder,
+    PublishSettingsBuilder, RetryConfigBuilder,
   };
   use crate::memory::session::{
     AppendOutcome, LogError, LogMessage, LogRecord, StoredLogMessage,
@@ -2014,5 +2290,265 @@ mod tests {
     };
     normalize_turn_output(&mut kept, false);
     assert_eq!(kept.calls.len(), 1);
+  }
+  #[test]
+  fn workflow_emitter_guide_example_compiles() {
+    let resolved_stream =
+      ResolvedStreamConfig::from_config(&StreamConfig::default())
+        .expect("stream defaults are valid");
+    let resolved_publish = resolve_publish(
+      &PublishSettings::default(),
+      resolved_stream.max_window(),
+      &RetryConfig::default(),
+    )
+    .expect("publish defaults are valid");
+    let now_ms = 1_700_000_000_000;
+    let agent_id = "agent-1";
+    let session_id = "session-1";
+    let mut ids = WorkflowIdGenerator::default();
+    let emission_id = ids
+      .next(now_ms, 7)
+      .expect("emission identifier fits in the ULID space");
+    let input = build_publish_input(
+      crate::stream::Source::new(agent_id, session_id),
+      emission_id,
+      "system.ready",
+      serde_json::json!({ "ready": true }),
+      now_ms,
+      EmitOptions::new(),
+      &resolved_stream,
+    );
+    let publish_options = publish_activity_options(&resolved_publish);
+
+    assert_eq!(input.envelope().kind(), "system.ready");
+    assert_eq!(input.envelope().source().agent_id(), agent_id);
+    assert_eq!(input.envelope().source().session_id(), session_id);
+    assert_eq!(input.envelope().occurred_at(), now_ms);
+    assert_eq!(
+      publish_options.close_timeouts.start_to_close(),
+      Some(Duration::from_secs(35))
+    );
+  }
+
+  #[test]
+  fn workflow_emission_identity_is_deterministic_across_replays() {
+    let stream = StreamConfig::default();
+    let resolved =
+      ResolvedStreamConfig::from_config(&stream).expect("defaults are valid");
+    let options = EmitOptions::new();
+    let body = serde_json::json!({"status": "ready"});
+
+    let source = crate::stream::Source::new("agent", "session");
+    let first = build_publish_input(
+      source.clone(),
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+      "system.ready",
+      body.clone(),
+      1_700_000_000_000,
+      options.clone(),
+      &resolved,
+    );
+    let second = build_publish_input(
+      source,
+      "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+      "system.ready",
+      body,
+      1_700_000_000_000,
+      options,
+      &resolved,
+    );
+
+    assert_eq!(first.envelope().event_id(), second.envelope().event_id());
+    assert_eq!(first.policy(), second.policy());
+    assert_eq!(first.window(), second.window());
+    assert_eq!(first.envelope().kind(), "system.ready");
+    assert_eq!(first.envelope().source().agent_id(), "agent");
+    assert_eq!(first.envelope().source().session_id(), "session");
+    assert_eq!(first.envelope().occurred_at(), 1_700_000_000_000);
+    assert!(first.envelope().chunk().is_none());
+    assert_eq!(first.window().millis(), 30_000);
+    let policy = first
+      .policy()
+      .to_policy()
+      .expect("snapshot policy is valid");
+    assert_eq!(policy.window().millis(), 30_000);
+    assert_eq!(policy.initial_wait(), Duration::from_millis(100));
+    let serialized =
+      serde_json::to_value(&first).expect("publish input serializes");
+    assert_eq!(
+      serialized
+        .get("envelope")
+        .and_then(|value| value.get("event_id"))
+        .and_then(serde_json::Value::as_str),
+      Some(first.envelope().event_id().as_str())
+    );
+  }
+
+  #[test]
+  fn workflow_id_sequence_is_shared_and_replay_safe() {
+    fn sequence() -> (String, String) {
+      let mut generator = WorkflowIdGenerator::default();
+      let message = generator
+        .next(10, 20)
+        .expect("message identifier fits in the ULID space");
+      let emission = generator
+        .next(10, 20)
+        .expect("emission identifier fits in the ULID space");
+      (message, emission)
+    }
+
+    let first = sequence();
+    let second = sequence();
+
+    assert_eq!(first, second);
+    assert_ne!(first.0, first.1);
+    assert!(first.1 > first.0);
+  }
+
+  #[test]
+  fn publish_activity_defaults_and_overrides_resolve_with_options() {
+    let window =
+      crate::stream::RetryWindow::from_millis(30_000).expect("positive window");
+    let default = resolve_publish(
+      &PublishSettings::default(),
+      window,
+      &RetryConfig::default(),
+    )
+    .expect("default publish settings are valid");
+    let options = publish_activity_options(&default);
+
+    assert_eq!(
+      options.close_timeouts.start_to_close(),
+      Some(Duration::from_secs(35))
+    );
+    assert_eq!(
+      options.heartbeat_timeout,
+      Some(Duration::from_millis(17_500))
+    );
+    assert_eq!(
+      options
+        .retry_policy
+        .expect("retry policy is set")
+        .maximum_attempts(),
+      5
+    );
+
+    let override_settings = PublishSettingsBuilder::default()
+      .schedule(
+        PublishScheduleBuilder::default()
+          .start_to_close_timeout_ms(50_000)
+          .schedule_to_close_timeout_ms(80_000)
+          .retry(
+            RetryConfigBuilder::default()
+              .maximum_attempts(2)
+              .build()
+              .expect("retry builds"),
+          )
+          .build()
+          .expect("schedule builds"),
+      )
+      .heartbeat_timeout_ms(10_000)
+      .build()
+      .expect("publish settings build");
+    let resolved_override =
+      resolve_publish(&override_settings, window, &RetryConfig::default())
+        .expect("override publish settings are valid");
+    let override_options = publish_activity_options(&resolved_override);
+
+    assert_eq!(
+      override_options.close_timeouts.start_to_close(),
+      Some(Duration::from_secs(50))
+    );
+    assert_eq!(
+      override_options.close_timeouts.schedule_to_close(),
+      Some(Duration::from_secs(80))
+    );
+    assert_eq!(
+      override_options.heartbeat_timeout,
+      Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+      override_options
+        .retry_policy
+        .expect("retry policy is set")
+        .maximum_attempts(),
+      2
+    );
+
+    let invalid = PublishSettingsBuilder::default()
+      .heartbeat_timeout_ms(35_000)
+      .build()
+      .expect("publish settings build");
+    let error = resolve_publish(&invalid, window, &RetryConfig::default())
+      .expect_err("heartbeat must be below start-to-close");
+    assert!(
+      error.to_string().contains("heartbeat_timeout_ms"),
+      "{error}"
+    );
+  }
+
+  #[test]
+  fn system_event_failure_is_logged_without_body_and_continues() {
+    let (_guard, collector) = crate::agent::test_support::capture();
+
+    handle_system_event_outcome(
+      "agent-1",
+      "session-1",
+      "event-1",
+      "system.ready",
+      true,
+    );
+    handle_system_event_outcome(
+      "agent-1",
+      "session-1",
+      "event-2",
+      "system.ready",
+      false,
+    );
+
+    let failure = collector
+      .events()
+      .into_iter()
+      .find(|event| event.message == "system event emission failed")
+      .expect("the failure is logged");
+    assert_eq!(failure.field("agent_id"), Some("agent-1"));
+    assert_eq!(failure.field("session_id"), Some("session-1"));
+    assert_eq!(failure.field("event_id"), Some("event-1"));
+    assert_eq!(failure.field("kind"), Some("system.ready"));
+    assert_eq!(failure.field("classification"), Some("publish_failed"));
+    assert!(failure.field("body").is_none());
+  }
+
+  #[test]
+  fn old_input_without_stream_and_publish_uses_defaults() {
+    let input = serde_json::from_value::<AgentLoopInput>(serde_json::json!({
+      "agent_id": "agent-a",
+      "session_id": "session-1",
+      "preamble_schedule": {}
+    }))
+    .expect("old histories still deserialize");
+
+    assert_eq!(input.stream, StreamConfig::default());
+    assert_eq!(input.publish, PublishSettings::default());
+  }
+
+  #[test]
+  fn runtime_snapshot_resolves_stream_and_publish_from_input() {
+    let input = AgentLoopInput::new(
+      "agent".to_owned(),
+      "session".to_owned(),
+      ActivitySchedule::default(),
+      LlmSettings::default(),
+      2,
+      RetryConfig::default(),
+    )
+    .with_stream(StreamConfig::default())
+    .with_publish(PublishSettings::default());
+    let runtime =
+      AgentLoopRuntime::new(input, "run".to_owned()).expect("snapshot valid");
+
+    assert_eq!(runtime.resolved_stream.window().millis(), 30_000);
+    assert_eq!(runtime.publish.start_to_close_timeout_ms, 35_000);
+    assert_eq!(runtime.publish.heartbeat_timeout_ms, 17_500);
   }
 }
