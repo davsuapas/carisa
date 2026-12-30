@@ -1,7 +1,7 @@
-//! Activity that stores an agent's preamble in the session log.
+//! Activity that stores an agent's preamble in the session journal.
 //!
-//! The activity owns the active [`LogStorage`] and the worker-local registry of
-//! agent runtimes. The workflow provides a Temporal-generated message ID,
+//! The activity owns the active [`LogStorage`] and the worker-local registry
+//! of agent runtimes. The workflow provides a Temporal-generated message ID,
 //! which is written into the initial partition with an insert-if-absent
 //! operation (`HSETNX` on Redis), so an activity retry is idempotent. The
 //! workflow run identifier only correlates traces; it does not name the

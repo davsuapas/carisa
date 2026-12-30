@@ -1,14 +1,27 @@
 //! Secret references accepted by agent platform configuration.
 //!
+//! A secret reference records how to obtain a credential without embedding it
+//! in configuration.
+//!
+//! # Behavior
+//!
+//! ## JSON form
+//!
 //! JSON uses an externally tagged object with exactly one variant, for
 //! example `{"literal":"value"}`, `{"env":"API_KEY"}`, or
 //! `{"file":"/run/secrets/api-key"}`.
 //!
+//! ## Resolution
+//!
 //! These values record how a secret is described. [`Secret::resolve`] reads
 //! the referenced variable or file and hands the value to `rig-core` as its
 //! redacting credential type, which is the only place the plain value
-//! travels. `Display` redacts all variants, but `Debug` does not, so
-//! configuration values should never be logged wholesale.
+//! travels.
+//!
+//! # Limits
+//!
+//! `Display` redacts all variants, but `Debug` does not, so configuration
+//! values should never be logged wholesale.
 
 use std::fmt;
 

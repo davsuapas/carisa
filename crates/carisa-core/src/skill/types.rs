@@ -2,10 +2,17 @@
 //!
 //! This module models the two skill categories used by Carisa: platform skills
 //! for built-in runtime capabilities and domain skills for user-defined or
-//! markdown-loaded behaviors. `Skill` stores either variant while
-//! `SkillMetadata` keeps the lightweight catalog view. Both variants keep only
-//! the declared tool names; origins and enablement are resolved by the
-//! catalog at run time.
+//! markdown-loaded behaviors. `PlatformSkill` and `DomainSkill` represent the
+//! two categories, while `SkillMetadata` keeps the lightweight catalog view.
+//! Both variants keep only the declared tool names; origins and enablement are
+//! resolved by the catalog at run time.
+//!
+//! # Behavior
+//!
+//! Builders deduplicate declared tool names in first order and validate them
+//! when the skill is built. In JSON, omitted tool lists default to empty.
+//! Skills with `always_load` set are excluded from the catalog because they
+//! are loaded automatically and should not appear in the user-facing catalog.
 
 use derive_builder::Builder;
 use serde::{Deserialize, Serialize};

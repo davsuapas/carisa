@@ -1,7 +1,11 @@
 //! Resolution of an agent to the provider, model, and generation it uses.
 //!
 //! Resolution is where platform precedence is applied, once, so neither the
-//! executor nor the caller has to repeat it:
+//! executor nor the caller has to repeat it.
+//!
+//! # Behavior
+//!
+//! ## Precedence
 //!
 //! 1. The model is the agent's [`AgentModel::id`], or the platform default
 //!    when the agent selects none.
@@ -14,7 +18,10 @@
 //! every agent through this module, so a broken reference fails at startup
 //! rather than on the first call.
 //!
-//! `resolve` is crate-internal so callers cannot bypass platform precedence.
+//! # Invariants
+//!
+//! - **Invariant: `resolve` stays crate-internal.** Callers cannot bypass
+//!   platform precedence.
 //!
 //! [`AgentModel::id`]: crate::agent::AgentModel::id
 

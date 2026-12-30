@@ -1,18 +1,11 @@
 //! Internal tool call journal records and model-facing result projection.
 //!
-//! # Why these records exist
+//! Tool call state is durable inside the session journal and is projected
+//! into the history sent to the next model request.
 //!
-//! Rig is used only to define tools, derive schemas, and validate arguments.
-//! It does not provide Carisa's durability. In Rig's own agent runtime the
-//! call state lives in memory inside one process, but Carisa deliberately does
-//! not use that runtime: the agent loop is a Temporal workflow and each tool
-//! call runs in a worker activity.
+//! # Behavior
 //!
-//! Temporal can retry an activity, run it on another worker, or resume it
-//! after a crash. Therefore the worker cannot decide from memory whether a
-//! call already ran, whether its external effect happened, or whether a
-//! terminal result already exists. The Event History also cannot carry
-//! complete arguments or results, because it would grow with user content.
+//! ## Journal records
 //!
 //! The session journal stores three separate pieces of information:
 //!
@@ -30,18 +23,7 @@
 //!    Errors, omissions, uncertain execution, not-executed calls, and
 //!    exhausted retries use the same record type as success.
 //!
-//! # Why the session append is reused
-//!
-//! No new tool write port or atomic primitive was introduced. The session
-//! `append` already inserts a record atomically and idempotently by id
-//! (`HSETNX` in a Redis transaction and a critical section in memory), and it
-//! already shares partitions, deduplication, and cold migration between
-//! messages and internal records. A parallel tool store would duplicate those
-//! guarantees and let the two writes disagree. Modelling the call state as
-//! two successive `append` records instead of one mutable row also avoids a
-//! read-modify-write race between a retried worker and a concurrent winner.
-//!
-//! # Derived call state
+//! ## Derived call state
 //!
 //! There is no mutable status field. State is derived from which records
 //! exist:
@@ -64,7 +46,7 @@
 //! no need for that distinction because it never retries a process-lost tool
 //! call under Temporal's durability contract.
 //!
-//! # Identifiers
+//! ## Identifiers
 //!
 //! Record identifiers are deterministic, unambiguous strings derived from
 //! `(message_id, call_id, kind)` outside the ULID namespace. Each component is
@@ -79,7 +61,7 @@
 //! so nothing depends on parsing an identifier and different kinds or
 //! delimited call ids cannot collide.
 //!
-//! # Model-facing projection and recovery to the LLM
+//! ## Model-facing projection and recovery to the LLM
 //!
 //! The history sent to the model is projected on every LLM call. Internal
 //! records never become provider messages. Each assistant message is followed
@@ -88,7 +70,55 @@
 //! the projected copy with a UTF-8 safe boundary and an explicit notice; the
 //! complete result stays unchanged in its journal record. A missing result
 //! while no activity is running is an internal error, never a silent
-//! omission.
+//! omission. For example:
+//!
+//! ```json
+//! // Assistant message stored in the journal (arguments live only here).
+//! {
+//!   "id": "01J000000000000000000001",
+//!   "message": {
+//!     "role": "assistant",
+//!     "content": [
+//!       {
+//!         "type": "toolcall",
+//!         "id": { "provider": "call-1" },
+//!         "function": {
+//!           "name": "search",
+//!           "arguments": { "query": "rust" }
+//!         }
+//!       }
+//!     ]
+//!   }
+//! }
+//! ```
+//!
+//! ```json
+//! // Start marker: no arguments, no result.
+//! {
+//!   "id": "tool-call:start:26:01J000000000000000000001:6:call-1",
+//!   "kind": "tool_call_start",
+//!   "payload": {
+//!     "message_id": "01J000000000000000000001",
+//!     "call_id": "call-1"
+//!   }
+//! }
+//! ```
+//!
+//! ```json
+//! // Terminal result: complete content, never sent raw in Temporal history.
+//! {
+//!   "id": "tool-call:result:26:01J000000000000000000001:6:call-1",
+//!   "kind": "tool_call_result",
+//!   "payload": {
+//!     "message_id": "01J000000000000000000001",
+//!     "call_id": "call-1",
+//!     "status": "success",
+//!     "content": "{\"results\":[\"complete result\"]}"
+//!   }
+//! }
+//! ```
+//!
+//! # How it works
 //!
 //! ```text
 //! worker execute_tool
@@ -102,6 +132,33 @@
 //! The journal is the only bridge between worker execution and the next LLM
 //! turn: the workflow never carries arguments or results, and the complete
 //! result remains recoverable after truncation or retries.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Tool call state is stored in the session journal.** Rig is
+//!   used only to define tools, derive schemas, and validate arguments. It
+//!   does not provide Carisa's durability. In Rig's own agent runtime the
+//!   call state lives in memory inside one process, but Carisa deliberately
+//!   does not use that runtime: the agent loop is a Temporal workflow and each
+//!   tool call runs in a worker activity. Temporal can retry an activity, run
+//!   it on another worker, or resume it after a crash. Therefore the worker
+//!   cannot decide from memory whether a call already ran, whether its
+//!   external effect happened, or whether a terminal result already exists.
+//!   The Event History also cannot carry complete arguments or results,
+//!   because it would grow with user content. Rejected: Rig's in-memory
+//!   runtime, worker memory, or Event History as the store. Affects: tool
+//!   recovery, idempotency, and result projection.
+//! - **Decision: The session append is reused for tool records.** No new
+//!   tool write port or atomic primitive was introduced. The session
+//!   `append` already inserts a record atomically and idempotently by id
+//!   (`HSETNX` in a Redis transaction and a critical section in memory), and
+//!   it already shares partitions, deduplication, and cold migration between
+//!   messages and internal records. A parallel tool store would duplicate
+//!   those guarantees and let the two writes disagree. Modelling the call
+//!   state as two successive `append` records instead of one mutable row also
+//!   avoids a read-modify-write race between a retried worker and a concurrent
+//!   winner. Rejected: a parallel tool store or one mutable row. Affects:
+//!   storage backends, deduplication, migration, and recovery.
 
 #![expect(
   clippy::redundant_pub_crate,
@@ -412,9 +469,11 @@ pub(crate) async fn stored_call(
   message_id: &str,
   call_id: &str,
 ) -> Result<Option<StoredToolCall>, StoreError> {
-  Ok(stored_calls(storage, agent_id, session_id, message_id)
-    .await?
-    .and_then(|calls| calls.get(call_id).cloned()))
+  Ok(
+    stored_calls(storage, agent_id, session_id, message_id)
+      .await?
+      .and_then(|calls| calls.get(call_id).cloned()),
+  )
 }
 
 /// Loads all model tool calls from one stored assistant message.
@@ -441,9 +500,7 @@ pub(crate) async fn stored_calls(
         call.id.wire().into_owned(),
         StoredToolCall {
           name: call.function.name.as_str().to_owned(),
-          arguments: serde_json::Value::Object(
-            call.function.arguments.clone(),
-          ),
+          arguments: serde_json::Value::Object(call.function.arguments.clone()),
           invalid_arguments: call.function.invalid_arguments.is_some(),
         },
       )

@@ -3,6 +3,30 @@
 //! A [`Worker`] registers the workflows and activities for exactly one
 //! [`AgentPlatform`]. A [`WorkerSet`] runs workers for distinct queues
 //! together and shuts down the remaining workers if one fails.
+//!
+//! # Behavior
+//!
+//! ## Worker
+//!
+//! A worker is built from exactly one [`AgentPlatform`] and polls that
+//! platform's task queue. Calling [`WorkerBuilder::platform`] more than once
+//! fails the build with [`WorkerError::MultiplePlatforms`], and omitting it
+//! fails with [`WorkerError::MissingPlatform`]. [`Worker::run`] consumes the
+//! worker because Temporal registrations and lifecycle belong to one run.
+//!
+//! ## Worker set
+//!
+//! [`WorkerSetBuilder`] requires at least one worker and rejects two workers
+//! polling the same task queue. During [`WorkerSet::run`], shutdown is
+//! signalled to every remaining worker and the first worker error is
+//! returned after all workers have shut down.
+//!
+//! # Limits
+//!
+//! The queue-uniqueness check covers only the workers in the set. It does
+//! not compare agent IDs or platform identity, and it cannot detect workers
+//! started by another process; separate deployments must coordinate their
+//! task queue names themselves.
 
 use std::{collections::HashSet, fmt};
 

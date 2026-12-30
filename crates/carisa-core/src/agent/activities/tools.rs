@@ -7,24 +7,31 @@
 //! short stable application failure codes without diagnostics or content;
 //! detailed errors stay in local traces.
 //!
+//! # Behavior
+//!
+//! ## Failure classification
+//!
+//! Temporal activity failures are classified into brief categories
+//! (`ToolActivityCallError`) before the workflow chooses finalization; raw
+//! diagnostics never cross into the workflow.
+//!
+//! # How it works
+//!
 //! The adapters are registered on the worker and scheduled by the workflow
 //! through the transport traits in `crate::tools::workflow_runtime`. They
 //! exist because storage (`LogStorage`, Redis or in-memory), provider calls,
-//! and tool clients are effects that cannot run in the deterministic workflow.
-//! Their inputs and outputs keep arguments and complete results in storage;
-//! only identities, classes, statuses, or bounded workflow views/decisions
-//! cross the Event History. Traces keep correlation identifiers, tool names,
-//! attempts, and stable codes; raw diagnostics and causes are never traced.
+//! and tool clients are effects that cannot run in the deterministic
+//! workflow. Their inputs and outputs keep arguments and complete results in
+//! storage; only identities, classes, statuses, or bounded workflow
+//! views/decisions cross the Event History. Traces keep correlation
+//! identifiers, tool names, attempts, and stable codes; raw diagnostics and
+//! causes are never traced.
 //!
 //! ```text
 //! workflow -> TemporalWorkflowControl
 //!          -> ToolsActivities          (thin Temporal adapter)
 //!          -> tools::activities logic  (storage + registry + recovery)
 //! ```
-//!
-//! Temporal activity failures are classified into brief categories
-//! (`ToolActivityCallError`) before the workflow chooses finalization; raw
-//! diagnostics never cross into the workflow.
 
 #![expect(
   dead_code,

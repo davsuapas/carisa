@@ -1,9 +1,18 @@
 //! Canonical tool names, versions, and compatibility primitives.
 //!
 //! Names and versions are validated when they are constructed so descriptors,
-//! declarations, and snapshots never carry malformed identifiers. Only the
-//! major component participates in compatibility: a compiled `1.5.0` satisfies
-//! a locked major `1`, while a different major is a conflict.
+//! declarations, and snapshots never carry malformed identifiers.
+//!
+//! # Behavior
+//!
+//! Names use lowercase ASCII letters, digits, `_`, and `-`, start with a
+//! lowercase ASCII letter, and contain at most 64 characters; parsing never
+//! rewrites a name. Versions are strict `MAJOR.MINOR.PATCH` triples.
+//!
+//! Only the major component participates in compatibility: a compiled `1.5.0`
+//! satisfies a locked major `1`, while a different major is a conflict.
+//!
+//! # Limits
 //!
 //! Persistent version locking across deployments and range resolution are out
 //! of scope for this build: only the major is compared between declarations,

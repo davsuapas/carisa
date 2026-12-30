@@ -1,17 +1,28 @@
 //! Runtime configuration for the Temporal agent loop.
 //!
-//! The configuration is grouped by the role that consumes each category:
+//! The configuration groups worker, workflow, and activity settings by the
+//! role that consumes each category.
 //!
-//! - [`WorkerConfig`]: what a platform's worker needs to poll (task queue and
-//!   workflow cache).
-//! - [`WorkflowConfig`]: how the client starts a workflow (timeouts, iteration
-//!   limit, and identifier conflict policy).
-//! - [`ActivitiesConfig`]: Temporal scheduling attributes for each activity
-//!   and the platform-wide retry defaults.
+//! # Concepts
+//!
+//! - **Concept: Worker configuration.** [`WorkerConfig`] describes what a
+//!   platform's worker needs to poll (task queue and workflow cache).
+//! - **Concept: Workflow configuration.** [`WorkflowConfig`] describes how
+//!   the client starts a workflow (timeouts, iteration limit, and identifier
+//!   conflict policy).
+//! - **Concept: Activities configuration.** [`ActivitiesConfig`] holds
+//!   Temporal scheduling attributes for each activity and the platform-wide
+//!   retry defaults.
+//!
+//! # Behavior
+//!
+//! ## Scheduling attributes
 //!
 //! The distinction matters. Temporal records the scheduling attributes in the
 //! workflow's Event History because the server needs them to retry the
 //! activity, so they travel in the workflow input.
+//!
+//! ## Retry overrides
 //!
 //! Retry settings are **overrides**: every field is optional and a missing one
 //! is inherited from the platform default in [`ActivitiesConfig`], then from
@@ -20,9 +31,13 @@
 //! The completion activity defaults to two attempts when neither the activity
 //! nor the platform sets a maximum; every other activity defaults to five.
 //!
+//! ## Task queues
+//!
 //! Each [`AgentPlatform`](super::AgentPlatform) configures one task queue.
 //! Its [`super::Worker`] polls that queue, and a [`super::WorkerSet`] requires
 //! every worker it runs to use a distinct queue.
+//!
+//! ## Injection
 //!
 //! The whole object is injected into
 //! [`AgentPlatformBuilder`](crate::agent::AgentPlatformBuilder) through the

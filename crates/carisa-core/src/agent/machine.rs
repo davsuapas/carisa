@@ -5,7 +5,9 @@
 //! transition is a pure function `next(state, event) -> state`, so the table
 //! is testable without Temporal and a replay always rebuilds the same state.
 //!
-//! # States
+//! # Behavior
+//!
+//! ## States
 //!
 //! ```text
 //! Start -> StorePreamble -> CallLlm -> Stop
@@ -21,7 +23,7 @@
 //! the last block; `Stop` is terminal until a later signal phase adds input
 //! waiting without rebuilding the machine.
 //!
-//! # State in memory and replay
+//! ## State in memory and replay
 //!
 //! The machine holds two transient, derived fields while a tool turn is in
 //! progress:
@@ -51,7 +53,15 @@
 //! never reset by tools), the accumulated usage, and the last message
 //! identifier returned when the loop stops.
 //!
-//! # Failure and limits
+//! ## Results are provider-neutral
+//!
+//! The workflow returns the internal [`AgentLoopResult`], which carries only
+//! status, usage, iterations, failure, and the identifier of the stored final
+//! message. The public [`AgentResult`] replaces that identifier with the
+//! projected message read from storage by the client result layer. Neither
+//! value carries raw rig messages or tool calls.
+//!
+//! ## Failure
 //!
 //! Any activity failure or an invalid transition ends in
 //! `Failed(AgentFailure)`. `CallLlm` runs a single
@@ -59,17 +69,13 @@
 //! no-op today and is the reserved place for applying workflow updates and
 //! stop requests.
 //!
+//! # Limits
+//!
+//! ## Turn limit
+//!
 //! [`AgentLoopMachine::max_turns`] counts completion turns, not tool batches:
 //! the counter is not reset when tools run, and reaching the limit before a
 //! new completion call fails with `FailureStage::IterationLimit`.
-//!
-//! # Results are provider-neutral
-//!
-//! The workflow returns the internal [`AgentLoopResult`], which carries only
-//! status, usage, iterations, failure, and the identifier of the stored final
-//! message. The public [`AgentResult`] replaces that identifier with the
-//! projected message read from storage by the client result layer. Neither
-//! value carries raw rig messages or tool calls.
 
 use std::mem;
 

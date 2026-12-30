@@ -5,12 +5,19 @@
 //! is a Rig system message, kept separate from conversation history; every
 //! request inserts it once ahead of the stored messages.
 //!
-//! The skill manager is a construction-time helper: it renders the catalog and
-//! the always-loaded skills into the preamble and is dropped afterwards. The
-//! runtime deliberately does not keep it, because nothing reads the skill
-//! registry until skill loading is wired into the loop, and retaining it would
-//! hold a second copy of every skill body per agent. When `load_skill` lands it
-//! will rebuild the registry from the platform's agents.
+//! # Behavior
+//!
+//! ## Skill manager
+//!
+//! The skill manager is a construction-time helper: it renders the catalog
+//! and the always-loaded skills into the preamble and is dropped afterwards.
+//! The runtime deliberately does not keep it, because nothing reads the
+//! skill registry until skill loading is wired into the loop, and retaining
+//! it would hold a second copy of every skill body per agent. When
+//! `load_skill` lands it will rebuild the registry from the platform's
+//! agents.
+//!
+//! ## Completion model
 //!
 //! The model is stored erased to [`Completion`], so the worker can inject
 //! either a configured provider model or a scripted test model without the

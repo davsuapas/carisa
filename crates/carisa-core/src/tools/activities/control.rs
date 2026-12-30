@@ -6,9 +6,13 @@
 //! and size, and returns only that bounded object. The workflow then runs the
 //! pure deterministic decision and schedules materialization with identities
 //! and the small serialized decision. Materialization reads the full
-//! arguments from storage, runs the tool's side-effect-free materializer,
-//! stores the complete result idempotently, and returns only its terminal
-//! status.
+//! arguments from storage, runs the tool's materializer, which may emit and
+//! must not perform a non-idempotent external effect, stores the complete
+//! result idempotently, and returns only its terminal status.
+//!
+//! # Behavior
+//!
+//! ## Contract violations
 //!
 //! Type or size violations of the projection or decision become brief
 //! semantic error results instead of widening the Event History. Storage

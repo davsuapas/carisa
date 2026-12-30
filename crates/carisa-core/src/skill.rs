@@ -1,27 +1,12 @@
 //! Skill definitions and helpers for the Carisa agent platform.
 //!
-//! The system supports two kinds of skills:
+//! The module defines platform and domain skills in `types`, parses markdown
+//! domain skills in `markdown`, renders prompt data through the registry in
+//! `manager`, and exposes errors in `error`.
 //!
-//! - Platform skills are built-in capabilities that ship with the runtime and
-//!   are intended for core behavior and bootstrap scenarios.
-//! - Domain skills are user-defined or imported skills that represent custom
-//!   behavior for a specific domain, typically created via the builder API or
-//!   parsed from markdown.
+//! # Examples
 //!
-//! The registry that coordinates them keeps a single index of both kinds and
-//! exposes the prompt data needed during orchestration. Both skill kinds may
-//! declare tool names with `.tools([...])`; those names are deduplicated and
-//! validated when the skill is built.
-//!
-//! A tool declared on the platform or directly on an agent is always enabled
-//! and carries no skill hints. A tool declared only by skills is enabled when
-//! at least one declaring skill is loaded at the start of the turn: initially
-//! that means a platform skill with `always_load` set, while other platform
-//! skills and domain skills stay unloaded until skill loading exists. The
-//! tool's description lists every declaring skill as a hint. See
-//! [`crate::tools`] for the complete authoring and configuration guide.
-//!
-//! # Example (domain skill via markdown)
+//! ## Domain skill from markdown
 //!
 //! ```markdown
 //! ---
@@ -51,10 +36,41 @@
 //!
 //! assert_eq!(skill.id(), "support-agent");
 //! ```
+//!
+//! # Concepts
+//!
+//! - **Concept: Platform skill.** A built-in capability that ships with the
+//!   runtime and is intended for core behavior and bootstrap scenarios.
+//! - **Concept: Domain skill.** A user-defined or imported skill that
+//!   represents custom behavior for a specific domain, typically created via
+//!   the builder API or parsed from markdown.
+//!
+//! # Behavior
+//!
+//! ## Registry and prompt data
+//!
+//! The registry that coordinates them keeps a single index of both kinds and
+//! exposes the prompt data needed during orchestration. Both skill kinds may
+//! declare tool names with `.tools([...])`; those names are deduplicated and
+//! validated when the skill is built.
+//!
+//! ## Tool enablement
+//!
+//! A tool declared on the platform or directly on an agent is always enabled
+//! and carries no skill hints. A tool declared only by skills is enabled when
+//! at least one declaring skill is loaded at the start of the turn: initially
+//! that means a platform skill with `always_load` set, while other platform
+//! skills and domain skills stay unloaded until skill loading exists. The
+//! tool's description lists every declaring skill as a hint. See
+//! [`crate::tools`] for the complete authoring and configuration guide.
 
+// Skill loading and markdown parsing errors.
 pub mod error;
+// Skill registry and prompt rendering.
 pub mod manager;
+// Markdown parser for domain skills.
 pub mod markdown;
+// Skill and skill metadata definitions and builders.
 pub mod types;
 
 pub use error::{LoadSkillError, MarkdownSkillError};

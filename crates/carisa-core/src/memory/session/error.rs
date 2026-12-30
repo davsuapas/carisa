@@ -1,4 +1,8 @@
-//! Errors shared by storage backends and log operations.
+//! Errors shared by storage backends and session journal operations.
+//!
+//! [`LogError`] covers failures from storage backends, JSON codecs,
+//! compression, completion streams, blocking tasks, invalid batch cursors,
+//! and internal backend invariants.
 
 use thiserror::Error as ThisError;
 

@@ -1,9 +1,21 @@
-//! Storage doubles available only while testing.
+//! In-memory storage implementations intended for deterministic tests.
+//!
+//! The module provides [`InMemoryLogStorage`], [`InMemoryColdStorage`], and
+//! [`InMemorySessionMetaStore`] as in-memory implementations of the session
+//! journal storage contracts.
+//!
+//! # Behavior
+//!
+//! ## Partitioning
 //!
 //! [`InMemoryLogStorage`] mirrors the Redis partitions: the preamble lives in
 //! partition `0`, conversation messages in the last partition, and a
 //! condensation opens a new one. `active_records` only reads the active
 //! conversation partition, so it never returns the preamble.
+//!
+//! # Limits
+//!
+//! The stores keep all state in process memory and do not persist it.
 
 use std::{collections::HashMap, sync::Mutex};
 

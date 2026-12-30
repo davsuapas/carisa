@@ -3,11 +3,24 @@
 //! The manager renders the prompts the runtime injects and lists the remaining
 //! skills in the catalog. [`SkillPrompt`] holds the final rendered payload.
 //!
+//! # Behavior
+//!
 //! Production only renders the `always_load` platform skills and one catalog
-//! line per remaining skill: a rendered skill body duplicates the definition
-//! the platform already owns, so it is produced on demand instead of kept. The
-//! indexed form exists only for tests, which exercise `load` until the loop
-//! wires skill loading in. When that lands the index moves to the runtime.
+//! line per remaining skill.
+//!
+//! # Limits
+//!
+//! The indexed form exists only for tests, which exercise `load` until the
+//! loop wires skill loading in. When that lands the index moves to the
+//! runtime.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Rendered skill bodies are produced on demand.** A rendered
+//!   skill body duplicates the definition the platform already owns, so it
+//!   is produced on demand instead of kept. Rejected: keeping the rendered
+//!   index in the production manager. Affects: prompt rendering and the
+//!   test-only indexed form.
 
 #[cfg(test)]
 use std::collections::HashMap;

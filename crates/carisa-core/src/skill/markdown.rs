@@ -1,11 +1,15 @@
 //! Markdown parsing for domain skills.
 //!
-//! Skills defined in markdown are expected to provide YAML frontmatter with the
-//! core metadata and a body containing the instructions. The parser validates
-//! the required fields and rejects empty instruction bodies.
+//! Skills defined in markdown are expected to provide YAML frontmatter with
+//! the core metadata and a body containing the instructions. The parser
+//! validates the required fields and rejects empty instruction bodies.
 //!
-//! Field scanning borrows each line instead of formatting a prefix per line, so
-//! the only allocations are the returned strings.
+//! # How it works
+//!
+//! ## Field scanning
+//!
+//! Field scanning borrows each line instead of formatting a prefix per line,
+//! so the only allocations are the returned strings.
 
 use crate::DomainSkillBuilder;
 use crate::skill::error::MarkdownSkillError;

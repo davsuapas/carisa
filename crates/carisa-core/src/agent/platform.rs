@@ -1,12 +1,15 @@
 //! Builder and validated agent platform.
 //!
 //! The builder gathers providers, the shared [`Transport`], models, defaults,
-//! agents, runtime settings, and log storage, then validates them into an
-//! [`AgentPlatform`]. Providers, models, and defaults can be loaded from JSON;
-//! agents and log storage are supplied in Rust. Each build validates all
-//! references and resolves each agent's model before the platform is returned.
+//! agents, runtime settings, and session journal storage, then validates them
+//! into an [`AgentPlatform`]. Providers, models, and defaults can be loaded
+//! from JSON; agents and session journal storage are supplied in Rust. Each
+//! build validates all references and resolves each agent's model before the
+//! platform is returned.
 //!
-//! # Configuration file
+//! # Behavior
+//!
+//! ## Configuration file
 //!
 //! The root object requires `schema_version: 1` and accepts `providers`,
 //! `transport`, `models`, `defaults`, `stream`, and `agent_runtime`. Unknown
@@ -25,8 +28,8 @@
 //! complete value; `default_model` changes only the default model. For a
 //! configuration with no file, start with
 //! [`AgentPlatformBuilder::new`] (or `default`) and provide `providers`,
-//! `transport`, `models`, `default_model`, agents, runtime settings, and log
-//! storage in Rust.
+//! `transport`, `models`, `default_model`, agents, runtime settings, and
+//! session journal storage in Rust.
 //!
 //! ```json
 //! {
@@ -92,6 +95,8 @@
 //! }
 //! ```
 //!
+//! ## Retry defaults
+//!
 //! Retry blocks are overrides: a field present in an activity wins, a missing
 //! one inherits `default_retry`, and a missing one there uses the type
 //! default (5 attempts, 100 ms, 2.0, 10 s). `maximum_interval_ms: null`
@@ -101,6 +106,8 @@
 //! `min(20 s, start_to_close / 2)`; validation rejects a publishing
 //! start-to-close that does not cover the maximum stream window plus the
 //! derived deadline margin.
+//!
+//! ## Message sink and stream configuration
 //!
 //! The message sink is Rust-only: pass one `Arc<dyn MessageSink>` with
 //! [`AgentPlatformBuilder::message_sink`] to share it across platforms. Without
@@ -117,6 +124,8 @@
 //! the emitter guide on [`crate::stream::Emitter`] before changing channel
 //! configuration or emission behavior.
 //!
+//! ## Provider kinds and credentials
+//!
 //! Provider `kind` identifies a registered provider dialect: use a vendor
 //! name when it has one dialect, or `vendor/format` otherwise. A gateway
 //! implementing the `OpenAI` API uses `kind: "openai"` with `base_url`.
@@ -124,10 +133,14 @@
 //! may be literal, read from an environment variable, or read from a file;
 //! they are resolved when the provider client is built, not when JSON is read.
 //!
+//! ## Agents
+//!
 //! Agents are Rust values rather than JSON entries, so per-agent model
 //! overrides require rebuilding the application. An agent without an
 //! explicit model uses the platform default. The resolution rules are
 //! documented in [`super::resolve`].
+//!
+//! ## Tool configuration
 //!
 //! The builder also declares platform-level tool names with `.tools([...])`,
 //! sets default tool properties with `.tool_config(ToolConfig::default()...)`,
@@ -154,7 +167,7 @@
 //! `continue`. See [`crate::tools`] for the complete authoring and
 //! configuration guide.
 //!
-//! # Worker startup
+//! ## Worker startup
 //!
 //! Building a [`super::Worker`] resolves each agent's model and creates its
 //! provider client. A credential that is missing or invalid therefore fails

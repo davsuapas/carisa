@@ -1,11 +1,14 @@
 //! Activity that runs one completion turn and persists its message.
 //!
-//! The activity owns the active log storage, the worker-local registry of
-//! agent runtimes, and the compiled tool registry. Its input carries only
-//! deterministic identifiers and the small run tool snapshot, so a retry
-//! writes the same message identifier and the backend deduplicates it.
+//! The activity owns the active session journal storage, the worker-local
+//! registry of agent runtimes, and the compiled tool registry. Its input
+//! carries only deterministic identifiers and the small run tool snapshot,
+//! so a retry writes the same message identifier and the backend
+//! deduplicates it.
 //!
-//! # Streaming and heartbeats
+//! # Behavior
+//!
+//! ## Streaming and heartbeats
 //!
 //! The model streams its reply. Text and reasoning fragments go to two
 //! independent channel streams (`llm.text` and `llm.reasoning`) through an
@@ -21,7 +24,7 @@
 //! See the emitter guide on [`Emitter`] for the effective window, heartbeat
 //! behavior, deterministic identifiers, and error handling.
 //!
-//! # Tools and turn classification
+//! ## Tools and turn classification
 //!
 //! The activity announces every tool in the run snapshot, including disabled
 //! ones, with its Rig definition and skill hints when the catalog carries
@@ -31,7 +34,7 @@
 //! the raw assistant message; an unknown tool or invalid arguments are
 //! marked invalid in the output instead of failing the turn.
 //!
-//! # Failure and idempotency
+//! ## Failure and idempotency
 //!
 //! A stream that fails midway writes nothing: the assistant message is only
 //! appended after the reply is fully folded and classified. Storage and
@@ -49,6 +52,8 @@
 //! message. Only a duplicate write triggers a read-back, so concurrent
 //! attempts return the result that won the idempotent insert without adding a
 //! read to the normal path.
+//!
+//! ## Tracing
 //!
 //! Tracing reports correlation identifiers, token counts, latency, and a tool
 //! count, never prompt or response text.

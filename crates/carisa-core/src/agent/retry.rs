@@ -1,22 +1,24 @@
 //! HTTP-level retry policy applied in front of the provider transport.
 //!
-//! [`Retries`](super::config::Retries) is executor configuration, not rig
-//! middleware: rig's middleware observes a request, it cannot re-send it.
-//! [`RetryingClient`] wraps a transport and re-sends transient failures before
-//! rig sees them, so a single completion attempt already absorbs short
-//! outages. Temporal still retries the whole activity, which is idempotent
-//! because the assistant message identifier is deterministic.
+//! [`Retries`] is executor configuration, not rig middleware: rig's
+//! middleware observes a request, it cannot re-send it. [`RetryingClient`]
+//! wraps a transport and re-sends transient failures before rig sees them, so
+//! a single completion attempt already absorbs short outages. Temporal still
+//! retries the whole activity, which is idempotent because the assistant
+//! message identifier is deterministic.
 //!
-//! # What is retried
+//! # Behavior
+//!
+//! ## What is retried
 //!
 //! Only failures that can plausibly succeed on a second try: transport errors
 //! without a response, and the statuses 408, 425, 429, 500, 502, 503, and
 //! 504. Everything else (an unbuildable client, a protocol error, any other
 //! 4xx) fails on the first send. A failure while streaming a body is not
 //! retried here either: the request already succeeded, and replaying it from
-//! the Middle of the body is not safe.
+//! the middle of the body is not safe.
 //!
-//! # Backoff
+//! ## Backoff
 //!
 //! Retries are deterministic: exponential backoff starting at the configured
 //! `backoff_ms`, doubling per retry and capped at [`MAX_BACKOFF_MS`], with no
@@ -24,7 +26,9 @@
 //! exceed the cap. Each retry logs one `warn!` with the attempt, the coarse
 //! outcome (transport or HTTP status), and the wait, never the body.
 //!
-//! # Composition with Temporal
+//! # Limits
+//!
+//! ## Composition with Temporal
 //!
 //! The worst case for one activity attempt is
 //! `(max_retries + 1) * timeout + sum(backoffs)`, and it must fit inside the

@@ -3,14 +3,16 @@
 //! The activity boundary does not carry rig types or message content: the
 //! workflow, the Event History, and the internal result only see the
 //! identifiers, usage, and status values defined here. The raw rig [`Message`]
-//! stays in session storage, referenced by its identifier, so the model can
-//! replay its own turns unchanged.
+//! stays in the session journal, referenced by its identifier, so the model
+//! can replay its own turns unchanged.
 //!
 //! [`FinalMessage`] is the projection of the assistant turn that the client
 //! result layer builds from the stored message. It never crosses the workflow
 //! or activity boundary.
 //!
-//! # Response classification
+//! # Behavior
+//!
+//! ## Response classification
 //!
 //! [`classify_response`] rejects provider failures, filtered content, and
 //! duplicate tool call identifiers within one message, and marks the turn

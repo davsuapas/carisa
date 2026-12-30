@@ -3,6 +3,26 @@
 //! Besides identity, instructions, skills, and model selection, an agent
 //! carries name-only tool declarations, optional per-agent tool defaults, and
 //! an optional complete failure-policy override.
+//!
+//! # Behavior
+//!
+//! ## Agent definition
+//!
+//! An [`Agent`] requires `id` and `instructions`; `nickname` is only a
+//! display label and defaults to the `id`. `max_turns`, when set, overrides
+//! the platform default
+//! ([`WorkflowConfig::max_turns`](crate::agent::WorkflowConfig::max_turns)),
+//! counts completion turns across tool batches, and is not reset when tools
+//! execute.
+//!
+//! Tool declarations are deduplicated in first order; invalid names and
+//! malformed [`ToolConfig`] values fail when the agent is built.
+//!
+//! ## Model selection
+//!
+//! [`AgentModel`] names a model configured on the platform and overlays
+//! generation overrides field by field; `additional_params` merges by key
+//! with the agent winning. Unknown fields in its JSON form are rejected.
 
 use std::collections::HashMap;
 

@@ -1,4 +1,20 @@
 //! Idempotent migration of sessions to cold storage.
+//!
+//! The module migrates any session with metadata, whether or not it is
+//! closed, from the active journal to cold storage. See
+//! [`migrate_session_to_cold`] for the batching and idempotency contract.
+//!
+//! # Behavior
+//!
+//! ## Missing metadata
+//!
+//! When the metadata store returns no metadata, migration returns `Ok(())`
+//! and changes nothing.
+//!
+//! ## Failure
+//!
+//! The first backend error is returned. The active journal is deleted only
+//! after every batch and the metadata have been written to cold storage.
 
 use std::sync::Arc;
 

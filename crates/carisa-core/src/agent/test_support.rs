@@ -3,15 +3,21 @@
 //! Tests that assert on traces need structured access to event fields without
 //! racing other tests. [`capture`] installs one global subscriber per test
 //! binary and points the current thread at a fresh collector; the returned
-//! guard clears that pointer when dropped. Events emitted on other threads are
-//! simply dropped, so parallel tests do not see each other's traces.
+//! guard clears that pointer when dropped.
+//!
+//! # Behavior
+//!
+//! ## Global subscriber
 //!
 //! A global subscriber is deliberate: tracing caches callsite interest
 //! process-wide, and a thread-local subscriber can lose a callsite to a
 //! concurrent test that is not capturing. The global subscriber keeps every
 //! callsite enabled; the thread-local pointer decides who records.
 //!
-//! This module is compiled only for tests.
+//! # Limits
+//!
+//! Events emitted on other threads are simply dropped, so parallel tests do
+//! not see each other's traces. This module is compiled only for tests.
 
 use std::{
   cell::RefCell,

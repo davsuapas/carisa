@@ -1,36 +1,29 @@
 //! The single boundary between this crate and `rig-core`.
 //!
-//! Everything that has to know about rig lives here:
+//! Everything that has to know about rig lives here: `ProviderId`,
+//! re-exported as [`crate::agent::ProviderId`]; turning a [`Provider`] plus
+//! the shared [`Transport`] into a configured `reqwest` client wrapped in
+//! rig's erased HTTP handle; building the completion model from a provider
+//! selection and a model identifier; building the validation request for a
+//! resolved model and the conversation request that carries the preamble plus
+//! session history; and checking a resolved model against the catalog rig
+//! ships.
 //!
-//! - `ProviderId`, re-exported as [`crate::agent::ProviderId`];
-//! - turning a [`Provider`] plus the shared [`Transport`] into a configured
-//!   `reqwest` client wrapped in rig's erased HTTP handle;
-//! - building the completion model from a provider selection and a model
-//!   identifier;
-//! - building the validation request for a resolved model and the
-//!   conversation request that carries the preamble plus session history;
-//! - checking a resolved model against the catalog rig ships.
+//! # Behavior
 //!
-//! Keeping the dependency here is a deliberate, local coupling: upgrading or
-//! forking rig is a change confined to this file. Two rules keep it that
-//! way: configure rig objects through its setters rather than by naming
-//! struct literals, and match on rig enums only where a value has to be
-//! split. The one exception is `CallerIdentity`, which rig exposes as a
-//! plain struct with no setter.
-//!
-//! # Transport
+//! ## Transport
 //!
 //! Each provider gets its own client because TLS settings are per provider
 //! while timeouts and the proxy are shared. Headers are applied as transport
 //! middleware, provider headers overriding [`Transport::default_headers`].
 //!
-//! # Secrets
+//! ## Secrets
 //!
 //! [`Secret::resolve`](crate::agent::Secret::resolve) happens here, when the
 //! client is built, never while configuration is parsed: a platform can be
 //! constructed without the environment being complete.
 //!
-//! # Retries
+//! ## Retries
 //!
 //! [`Retries`](crate::agent::config::Retries) is executor configuration, not
 //! rig middleware: rig's middleware observes a request, it cannot re-send one.
@@ -44,6 +37,21 @@
 //! inside the activity `start_to_close` timeout. Because a re-sent POST can be
 //! processed twice by the provider (duplicating token consumption),
 //! `max_retries: 0` disables the HTTP layer.
+//!
+//! # Invariants
+//!
+//! - **Invariant: Rig objects are configured through setters, not struct
+//!   literals, and rig enums are matched only where a value has to be
+//!   split.** `CallerIdentity` is the one exception because rig exposes it
+//!   as a plain struct with no setter.
+//!
+//! # Design decisions
+//!
+//! - **Decision: The rig dependency stays local to this module.** Keeping
+//!   the dependency here is a deliberate, local coupling: upgrading or
+//!   forking rig is a change confined to this file. Rejected: spreading rig
+//!   types and construction across configuration and runtime modules.
+//!   Affects: configuration, model resolution, and provider connection.
 
 use std::{collections::HashMap, fs, str::FromStr, time::Duration};
 

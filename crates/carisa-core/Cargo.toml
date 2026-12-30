@@ -9,11 +9,8 @@ license = "MIT"
 repository = "https://github.com/davsuapas/carisa"
 
 [dependencies]
+carisa-tools-macros = { package = "carisa-macros", path = "../carisa-macros" }
 async-trait = "0.1.92"
-carisa-tools-macros = {
-  package = "carisa-macros",
-  path = "../carisa-macros",
-}
 derive_builder = "0.20.2"
 futures-util = "0.3.34"
 futures = "0.3.34"
@@ -75,6 +72,7 @@ trivial_numeric_casts = { level = "warn" }
 unit_bindings = { level = "warn" }
 single_use_lifetimes = { level = "warn" }
 explicit_outlives_requirements = { level = "warn" }
+
 
 [lints.rustdoc]
 broken_intra_doc_links = { level = "deny" }

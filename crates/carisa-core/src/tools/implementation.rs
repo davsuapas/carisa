@@ -6,6 +6,10 @@
 //! in names, versions, descriptions, and metadata. The runtime never asks the
 //! author to serialize arguments manually or to name Temporal types.
 //!
+//! # Behavior
+//!
+//! ## Failure boundary
+//!
 //! [`ToolFailure`] keeps the boundary explicit: a semantic failure is stored
 //! as the tool result and returned to the model, while an infrastructure
 //! failure propagates to Temporal for retry under the tool policy.

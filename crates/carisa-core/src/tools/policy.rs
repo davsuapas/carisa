@@ -1,41 +1,34 @@
 //! Tool defaults, failure policy, and effective-value cascade.
 //!
 //! Platform and agent builders configure optional tool defaults through
-//! [`ToolConfig`]. Each level only overrides the properties it sets, so the
-//! effective value of `timeout`, `total_timeout`, `heartbeat`, `max_output`,
-//! and `retries` is resolved property by property in the order tool → agent →
-//! platform → built-in default (`5s`, `timeout × attempts`,
-//! `min(30 s, 80 % timeout)`, `8KiB`, `3`). A non-idempotent activity tool
-//! always resolves one attempt regardless of inherited defaults. The derived
-//! heartbeat is computed after resolving the timeout, and resolved tools
-//! validate `0 < heartbeat < timeout` and `total_timeout >= timeout`.
+//! [`ToolConfig`].
+//!
+//! # Behavior
+//!
+//! ## Effective-value cascade
+//!
+//! Each level only overrides the properties it sets, so the effective value of
+//! `timeout`, `total_timeout`, `heartbeat`, `max_output`, and `retries` is
+//! resolved property by property in the order tool → agent → platform →
+//! built-in default (`5s`, `timeout × attempts`, `min(30 s, 80 % timeout)`,
+//! `8KiB`, `3`). A non-idempotent activity tool always resolves one attempt
+//! regardless of inherited defaults. The derived heartbeat is computed after
+//! resolving the timeout, and resolved tools validate `0 < heartbeat <
+//! timeout` and `total_timeout >= timeout`.
 //!
 //! Durations use a positive integer with `ms`, `s`, `m`, or `h`; sizes use a
 //! positive integer with `B`, `KiB`, or `MiB`. Units are case-sensitive and
 //! fractions are rejected; see the [`ToolConfig`] setters for examples.
 //!
+//! ## Failure policy
+//!
 //! The failure policy is independent from that cascade. An agent either keeps
 //! the platform policy or replaces it completely for its own tools; when
 //! neither level sets one, calls continue after a failed barrier.
 //!
-//! # Why the cascade works property by property
+//! # How it works
 //!
-//! Each level substitutes only the properties it declares, so setting
-//! `retries` on an agent does not discard the platform `timeout`. Replacing
-//! the whole `ToolConfig` would surprise operators and force every level to
-//! repeat inherited values. The tool-level declaration ignores every lower
-//! level only for the property it sets; the rest keep falling through to the
-//! built-in defaults (`5s`, `8KiB`, `3`).
-//!
-//! # Why the failure policy is an all-or-nothing override
-//!
-//! The policy is a single enum, not a set of fields, so merging levels is
-//! meaningless. An agent without the property inherits the platform value;
-//! an agent that sets it replaces the platform value completely. A missing
-//! value in both levels resolves to `continue`, which keeps later calls
-//! running when a barrier fails instead of silently dropping work.
-//!
-//! # Ownership of the failure policy
+//! ## Ownership of the failure policy
 //!
 //! The tool itself never declares this policy. The flow is:
 //!
@@ -50,6 +43,25 @@
 //! workflow and the pure planner never consult live platform or agent
 //! configuration. Only a non-successful barrier activates the policy; a
 //! parallel block failure never does.
+//!
+//! # Design decisions
+//!
+//! - **Decision: The cascade works property by property.** Each level
+//!   substitutes only the properties it declares, so setting `retries` on an
+//!   agent does not discard the platform `timeout`. Rejected: replacing the
+//!   whole `ToolConfig` at a level, which would surprise operators and force
+//!   every level to repeat inherited values. The tool-level declaration
+//!   ignores every lower level only for the property it sets; the rest keep
+//!   falling through to the built-in defaults (`5s`, `8KiB`, `3`). Affects:
+//!   tool, agent, and platform tool defaults.
+//! - **Decision: The failure policy is an all-or-nothing override.** The
+//!   policy is a single enum, not a set of fields, so merging levels is
+//!   meaningless. Rejected: merging policy levels. An agent without the
+//!   property inherits the platform value; an agent that sets it replaces the
+//!   platform value completely. A missing value in both levels resolves to
+//!   `continue`, which keeps later calls running when a barrier fails instead
+//!   of silently dropping work. Affects: platform and agent failure-policy
+//!   resolution.
 
 #![expect(
   clippy::redundant_pub_crate,

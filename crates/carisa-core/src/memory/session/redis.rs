@@ -1,29 +1,48 @@
-//! Redis implementation of active session-journal and metadata storage.
+//! Redis implementation of active session journal and metadata storage.
 //!
-//! # Design overview
-//!
-//! Session records are stored in **per-session partitions**. Each partition
-//! is a Redis hash whose fields are record ids and whose values are
-//! zstd-compressed JSON payloads. Message records preserve their legacy
-//! `LogMessage` representation, including provider items; internal records
-//! share the same journal without being interpreted as provider messages.
-//! The hash acts as both index and data, so a read needs no separate index
-//! lookup.
-//!
-//! A condensation message closes the current partition and opens a new one
-//! whose first entry is that condensation. This keeps the active journal
-//! small: `active_records` only ever reads the current partition. The caller
-//! projects records into model messages, keeping tool-result policy outside
-//! the storage backend.
-//!
-//! # Usage
-//!
+//! The module implements [`LogStorage`] and [`SessionMetaStore`] on Redis,
+//! storing session records in per-session partitions and metadata as JSON.
 //! See [`RedisLogStorage::builder`] for a complete construction example with
 //! custom compression settings, and [`RedisLogStorage::new`] for the default
 //! setup. The examples live on those items so they stay next to the API they
 //! describe.
 //!
-//! # Key layout
+//! # Concepts
+//!
+//! - **Concept: Session partition.** Session records are stored in
+//!   per-session partitions. Each partition is a Redis hash whose fields are
+//!   record ids and whose values are zstd-compressed JSON payloads. Message
+//!   records preserve their legacy `LogMessage` representation, including
+//!   provider items; internal records share the same journal without being
+//!   interpreted as provider messages.
+//!
+//! # Behavior
+//!
+//! ## Partitioning
+//!
+//! A condensation message closes the current partition and opens a new one
+//! whose first entry is that condensation. This keeps the active journal
+//! small: `active_records` only ever reads the current partition.
+//!
+//! ## Drain and deletion
+//!
+//! `drain_next_batch` reads the partition at the requested cursor, returns
+//! its records sorted by id with the next cursor, and returns `None` when the
+//! cursor is beyond the current partition pointer or the partition is empty.
+//! `delete_session` deletes the pointer and every partition from `0` through
+//! the current pointer; when the pointer is missing it uses partition `1`.
+//!
+//! # Limits
+//!
+//! `append` is expected to receive few records per call, so records are
+//! compressed one by one.
+//!
+//! A `batch_index` that cannot be represented as an `i64` fails with
+//! [`LogError::InvalidBatchIndex`].
+//!
+//! # How it works
+//!
+//! ## Key layout
 //!
 //! ```text
 //! session:{agent_id}:{session_id}:part:{partition}   HASH<MessageId, payload>
@@ -31,11 +50,11 @@
 //! meta:{agent_id}:{session_id}                       JSON SessionMeta
 //! ```
 //!
-//! Partition `0` (`INITIAL_PARTITION`) holds the optional preamble. Conversation
-//! messages start in partition `1`; condensations advance the active
-//! conversation partition.
+//! Partition `0` (`INITIAL_PARTITION`) holds the optional preamble.
+//! Conversation messages start in partition `1`; condensations advance the
+//! active conversation partition.
 //!
-//! # Write path (`append`)
+//! ## Write path (`append`)
 //!
 //! `append` reads the partition pointer (defaulting to `1`) and writes
 //! conversation and internal records with `HSETNX` into the active partition,
@@ -47,31 +66,32 @@
 //! returns each insert result so callers can distinguish new writes from
 //! duplicates without another read.
 //!
-//! `append` is expected to receive few records per call, so records are
-//! compressed one by one. `find_active_record` uses the partition pointer and
-//! `HGET` to recover one journal record without scanning older partitions.
+//! The hash acts as both index and data, so a read needs no separate index
+//! lookup.
 //!
-//! # Read path (`active_records`)
+//! `find_active_record` uses the partition pointer and `HGET` to recover one
+//! journal record without scanning older partitions.
+//!
+//! ## Read path (`active_records`)
 //!
 //! `active_records` resolves the active conversation partition with `GET`,
 //! never reading partition `0`, and then reads it with a single `HGETALL`.
 //! Since `HGETALL` does not guarantee field order, decoded records are sorted
 //! by id. ULID message ids retain chronological order; internal records are
-//! located by their deterministic ids.
+//! located by their deterministic ids. The caller projects records into model
+//! messages, keeping tool-result policy outside the storage backend.
 //!
-//! # Compression and the blocking pool
+//! ## Compression and the blocking pool
 //!
 //! Payloads are compressed with zstd (default level `3`). Compression and
 //! decompression are CPU-bound, so work above `compress_blocking_threshold` is
 //! moved to the blocking pool with `tokio::task::spawn_blocking`. The
 //! threshold is applied per record when compressing and to the whole batch
-//! when decompressing a partition.
-//!
-//! # Testability
-//!
-//! The storage is generic over the connection type `C` so tests can inject
-//! `redis_test::MockRedisConnection`; production uses
-//! `redis::aio::ConnectionManager`.
+//! when decompressing a partition. The default threshold is 8 KiB
+//! (`DEFAULT_COMPRESS_BLOCKING_THRESHOLD`). Compression takes the blocking
+//! path when the serialized JSON length is not less than the threshold;
+//! decompression takes it when the combined compressed payload length is not
+//! less than the threshold.
 
 use std::collections::HashMap;
 

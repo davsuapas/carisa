@@ -1,11 +1,17 @@
 //! Temporal activity options derived from the immutable run snapshot.
 //!
+//! # Behavior
+//!
+//! ## Tool execution
+//!
 //! Tool execution options come from the effective values frozen for each
 //! agent, never from live configuration. Per-attempt timeout maps to Temporal
 //! `start_to_close`; the total timeout maps to `schedule_to_close` so it
 //! covers every retry. When the tool declares no total timeout, the bound is
 //! the per-attempt timeout multiplied by the finite retry budget. A
 //! non-idempotent tool always receives a single Temporal attempt.
+//!
+//! ## Control activities
 //!
 //! Finalization and workflow control activities have their own fixed options
 //! independent of the tool policy. Finalization retries until its idempotent

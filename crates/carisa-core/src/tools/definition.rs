@@ -2,15 +2,28 @@
 //!
 //! A tool's model-facing definition is built once from its descriptor and the
 //! `JsonSchema` of its `Args` type through Rig's schema and validation
-//! adapters. The announced schema, schema validation, and typed decoding all
-//! use that same derivation, so the model contract cannot drift from the Rust
-//! arguments type. Rig is used only for description, schema, and validation;
-//! its `ToolSet` and execution loop are never involved.
+//! adapters.
+//!
+//! # Behavior
+//!
+//! ## Tool definitions
+//!
+//! The announced schema, schema validation, and typed decoding all use that
+//! same derivation, so the model contract cannot drift from the Rust arguments
+//! type. Rig is used only for description, schema, and validation; its
+//! `ToolSet` and execution loop are never involved.
+//!
+//! ## Workflow views
 //!
 //! Workflow views are also derived from their Rust type. The declared object
 //! fields become bounded JSON-pointer selectors, and the projected value is
 //! validated against the view schema and decoded into the typed view before
 //! deterministic decision logic sees it. The full arguments stay in storage.
+//!
+//! # Limits
+//!
+//! A workflow view may declare at most 64 selectors. Projected views and
+//! workflow decisions are each bounded to 4 KiB.
 
 #![expect(
   clippy::redundant_pub_crate,

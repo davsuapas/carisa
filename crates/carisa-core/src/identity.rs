@@ -2,6 +2,15 @@
 //!
 //! These aliases provide consistent names for agent and session identifiers
 //! without coupling consumers to a particular subsystem.
+//!
+//! # Behavior
+//!
+//! `AgentId` and `SessionId` are `String` aliases. [`generate_id`] returns a
+//! fresh ULID for a new identifier. `next_ulid` returns a ULID greater than
+//! `last` even when timestamps do not advance, using the timestamp and
+//! entropy supplied by the caller so workflow code can use Temporal's
+//! replay-safe clock and random generator; it returns `None` only when the
+//! ULID space is exhausted.
 
 use ulid::Ulid;
 

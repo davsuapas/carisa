@@ -3,7 +3,8 @@
 //! Carisa runs LLM agents as durable Temporal workflows. An agent is a Rust
 //! value that combines instructions, optional skills, and a model; the
 //! platform validates that definition against a JSON configuration of
-//! providers and models, and a worker executes the resulting workflows.
+//! providers and models, and a worker executes the resulting workflows. The
+//! most used types are re-exported at the crate root.
 //!
 //! # Quick start
 //!
@@ -115,41 +116,28 @@
 //! see [`stream`] for the sink and emitter guides and examples. See [`agent`]
 //! for provider, model, and workflow configuration.
 //!
-//! # Modules
+//! # How it works
 //!
-//! - [`agent`]: agent and platform builders, provider and model
-//!   configuration, runtime settings, and the entry points that start the
-//!   Temporal workflows.
-//! - [`skill`]: reusable capabilities attached to an agent, either platform
-//!   skills shipped with the runtime or domain skills written in Rust or
-//!   Markdown.
-//! - [`memory`]: durable session history. It defines the storage abstraction
-//!   and provides in-memory and Redis implementations.
-//! - [`tools`]: tool authoring contracts, default tool configuration, failure
-//!   policy, and declarations on platforms, agents, and skills.
-//! - [`identity`]: shared agent and session identifier aliases, plus ULID
-//!   generation for new sessions.
-//! - [`stream`]: transport-independent output channel contracts, envelope,
-//!   deterministic identity, retry budget, and heartbeat during waits.
-//!
-//! # Concepts and decisions
-//!
-//! Each owner module documents the concepts and decisions it is responsible
-//! for. The output channel's concepts, transport independence, source
-//! ownership, deterministic identity, effective window, heartbeat, and failure
-//! semantics live in [`stream`] and are the reference for changes to that
-//! module.
-//!
-//! The most used types are re-exported at the crate root.
+//! The platform validates agent, skill, tool, and model configuration at
+//! build time. Workers run Temporal workflows whose activities call the
+//! completion model and tools, persist session journal records through
+//! [`memory::session`], and publish output through the transport-independent
+//! [`stream`] channel.
 
 #[cfg(test)]
 extern crate self as carisa_core;
 
+// Agent platform builders, runtime configuration, workflows, and workers.
 pub mod agent;
+// Shared agent and session identifiers and ULID generation.
 pub mod identity;
+// Session journal types, storage contracts, backends, and migration.
 pub mod memory;
+// Skill types, markdown parsing, errors, and prompt rendering.
 pub mod skill;
+// Transport-independent message sink, envelopes, emitter, and retry policy.
 pub mod stream;
+// Tool authoring, configuration, catalog, planning, and runtime bridge.
 pub mod tools;
 
 pub use agent::{

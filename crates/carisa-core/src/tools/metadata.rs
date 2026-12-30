@@ -6,24 +6,28 @@
 //! Workflow tools require only a version and an optional output limit; they
 //! always run as barriers and reject activity-only metadata.
 //!
+//! # Behavior
+//!
 //! [`Idempotency`] and [`Concurrency`] are public because they appear in the
 //! authoring trait contract. The validated metadata record itself stays
 //! crate-internal and is consumed by descriptors, snapshots, and execution.
-//!
-//! # Why idempotency has three variants
-//!
-//! The absence of a guarantee is not the same as a guarantee. `Natural` lets
-//! Temporal retry because repeating the effect does not worsen it; `Key`
-//! also retries, but the tool must deduplicate its external effect using the
-//! context key; `None` forces a single attempt and can report an uncertain
-//! outcome. A boolean would force either unsafe retries or unnecessary
-//! single-attempt execution for one of the two safe contracts.
 //!
 //! Static metadata is declared on the attribute. A value that cannot be
 //! static names a function path instead: the classifier receives the typed
 //! arguments per call in the worker, while metadata that does not depend on
 //! the call is evaluated once when the platform is built and frozen as a
 //! small value in the run snapshot.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Idempotency has three variants.** The absence of a
+//!   guarantee is not the same as a guarantee. `Natural` lets Temporal retry
+//!   because repeating the effect does not worsen it; `Key` also retries, but
+//!   the tool must deduplicate its external effect using the context key;
+//!   `None` forces a single attempt and can report an uncertain outcome.
+//!   Rejected: a boolean, which would force either unsafe retries or
+//!   unnecessary single-attempt execution for one of the two safe contracts.
+//!   Affects: activity tool retry planning and outcome reporting.
 
 #![expect(
   clippy::redundant_pub_crate,

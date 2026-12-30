@@ -4,12 +4,20 @@
 //! [`Envelope`], [`Source`], [`Link`]/[`LinkKind`], [`Chunk`]/[`Phase`],
 //! [`SendError`], [`EmitCause`], [`EmitError`], [`EmitOptions`], and
 //! [`StreamOptions`] — together with [`Emitter`], [`StreamEmitter`], and
-//! [`StartedStream`]. An [`Emitter`] clones cheaply through an `Arc` and is
-//! `Send + Sync`. Each call serializes the typed body once into
-//! `serde_json::Value`, builds the envelope once with the source and logical
-//! position fixed by the execution context, and passes that envelope by
-//! reference to every retry. No labels, identifiers, or envelopes are rebuilt
-//! on retries, and the body is never cloned between attempts.
+//! [`StartedStream`].
+//!
+//! # Behavior
+//!
+//! ## Complete emission
+//!
+//! An [`Emitter`] clones cheaply through an `Arc` and is `Send + Sync`. Each
+//! call serializes the typed body once into `serde_json::Value`, builds the
+//! envelope once with the source and logical position fixed by the execution
+//! context, and passes that envelope by reference to every retry. No labels,
+//! identifiers, or envelopes are rebuilt on retries, and the body is never
+//! cloned between attempts.
+//!
+//! ## Chunked streams
 //!
 //! A chunked stream derives one stable `stream_id` before opening. `Start`
 //! must be confirmed before any `Delta` is attempted, each chunk has its own
@@ -19,11 +27,22 @@
 //! an `Error` chunk as a best effort. A stream is complete only after a
 //! confirmed `End`.
 //!
-//! Construction of [`Emitter`] and [`EmissionContext`] is crate-private.
-//! Emitting code supplies only the `kind`, the body, and [`EmitOptions`];
-//! `source` and `occurred_at` are fixed by the context. A failure that ends an
-//! emission is logged once with correlation metadata and classification only,
-//! never with the body.
+//! ## Failures and logging
+//!
+//! A failure that ends an emission is logged once with correlation metadata
+//! and classification only, never with the body.
+//!
+//! # Limits
+//!
+//! A stream or chunk counter that exhausts its 32-bit identity range returns
+//! [`EmitError::IdentityExhausted`].
+//!
+//! # Invariants
+//!
+//! - **Invariant: Emission context is immutable to emitting code.**
+//!   Construction of [`Emitter`] and `EmissionContext` is crate-private.
+//!   Emitting code supplies only the `kind`, the body, and [`EmitOptions`];
+//!   `source` and `occurred_at` are fixed by the context.
 
 #![expect(
   clippy::redundant_pub_crate,

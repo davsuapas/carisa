@@ -1,11 +1,16 @@
 //! Retry window, effective activity budget, and heartbeat-aware retries.
 //!
 //! The configured [`RetryPolicy`] holds a maximum confirmation window and an
-//! exponential backoff. Before the first attempt the engine computes the
-//! effective confirmation deadline as the minimum of the configured window
-//! deadline and the activity deadline minus the derived safety margin
-//! `min(5 s, max(1 s, 10 % of start_to_close))`. The margin is never
-//! configurable.
+//! exponential backoff.
+//!
+//! # Behavior
+//!
+//! ## Effective deadline
+//!
+//! Before the first attempt the engine computes the effective confirmation
+//! deadline as the minimum of the configured window deadline and the activity
+//! deadline minus the derived safety margin
+//! `min(5 s, max(1 s, 10 % of start_to_close))`.
 //!
 //! A send that cannot start or whose next retry cannot start before the
 //! effective deadline is not attempted; the engine returns
@@ -14,6 +19,8 @@
 //! the limiting factor. Every sink call is cancelled at the effective
 //! deadline, so the emitter never waits for Temporal to cancel the activity.
 //!
+//! ## Heartbeat
+//!
 //! When the activity configures heartbeat, the empty heartbeat runs in the
 //! same future as sends and backoff through `select!`. It is coalesced at most
 //! every `heartbeat_timeout / 2`, never starts if the send finishes before the
@@ -21,6 +28,12 @@
 //! returned future drops the send and the heartbeat together; no task is
 //! detached. A heartbeat error is reported separately from an unconfirmed
 //! send.
+//!
+//! # Limits
+//!
+//! The margin is never configurable.
+//!
+//! # How it works
 //!
 //! The clock is an internal abstraction so tests can run with paused time.
 

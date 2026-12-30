@@ -3,17 +3,24 @@
 //! This module owns the identifier newtypes [`EventId`], [`StreamId`], and
 //! [`Attempt`], the crate-internal [`Position`] of an emission, and their
 //! derivation for complete messages, stable streams, and chunk events.
-//! Identifiers are derived from a canonical byte encoding followed by SHA-256.
-//! The encoding starts with a length-prefixed domain, then writes
-//! every field as a big-endian `u64` length followed by its UTF-8 bytes.
-//! Optional fields begin with a one-byte presence tag; present fields then
-//! carry their length and bytes. Logical positions carry a variant tag so an
-//! activity emission and a workflow emission can never collide even if their
-//! identifier strings are equal.
 //!
-//! There is no clock, randomness, hash-map iteration, or memory address in the
-//! input. The golden vectors in the tests freeze the byte layout so an
-//! accidental serialization change fails immediately.
+//! # Behavior
+//!
+//! Identifiers are derived from a canonical byte encoding followed by SHA-256.
+//! The encoding starts with a length-prefixed domain, then writes every field
+//! with its big-endian `u64` length followed by its bytes; text fields use
+//! UTF-8 and numeric fields use their big-endian encoding. Optional fields
+//! begin with a one-byte presence tag; present fields then carry their length
+//! and bytes. Logical positions carry a variant tag so an activity emission
+//! and a workflow emission can never collide even if their identifier strings
+//! are equal.
+//!
+//! # Invariants
+//!
+//! - **Invariant: Identity inputs are deterministic.** There is no clock,
+//!   randomness, hash-map iteration, or memory address in the input. The
+//!   golden vectors in the tests freeze the byte layout so an accidental
+//!   serialization change fails immediately.
 
 #![expect(
   clippy::redundant_pub_crate,

@@ -1,4 +1,9 @@
-//! Asynchronous contracts for storing session events and metadata.
+//! Asynchronous contracts for storing session journal records and metadata.
+//!
+//! The module defines [`LogStorage`] for an active session journal,
+//! [`ColdStorage`] for migrated records, and [`SessionMetaStore`] for
+//! lightweight session metadata. Backend implementations live in the
+//! corresponding storage modules.
 
 use async_trait::async_trait;
 

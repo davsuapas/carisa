@@ -4,12 +4,20 @@
 //! author's typed implementation of `carisa_core::tools::ActivityTool` or
 //! `carisa_core::tools::WorkflowTool`. They fill the metadata constants and
 //! methods of the authoring contract; the crate root re-exports the macros from
-//! its public `tools` facade. The macros never register tools globally.
+//! its public `tools` facade.
+//!
+//! # Behavior
+//!
+//! ## Validation
 //!
 //! The generated code only names the public authoring contract of the core
 //! crate. Literal metadata is parsed and validated here so malformed versions,
 //! forbidden workflow metadata, unknown attributes, and non-idempotent retry
 //! policies fail before any workflow starts.
+//!
+//! ## Registration
+//!
+//! The macros never register tools globally.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};

@@ -5,6 +5,10 @@
 //! consumes the result of another, and those results become available only to
 //! the next completion turn.
 //!
+//! # Behavior
+//!
+//! ## Planning
+//!
 //! This module is deterministic and side-effect free. It receives calls in
 //! their original message order together with the already-known existence,
 //! validity, enablement, kind, and concurrency class, and returns ordered
@@ -26,18 +30,10 @@
 //! classifiers or touch tool arguments; the worker derives the class before
 //! this module sees the call.
 //!
-//! # Who decides the failure policy
+//! Precheck errors are attached to the surrounding parallel block instead of
+//! splitting it; they never execute a tool and are finalized as brief errors.
 //!
-//! The user configures [`ToolFailurePolicy`] on the platform or on an agent;
-//! an agent value replaces the platform value completely, and `continue` is
-//! the default when neither sets one. The catalog resolves that value once per
-//! agent into the run snapshot. This module receives the frozen policy in
-//! [`BatchPlan::new`] and applies it purely in [`BatchPlan::complete_block`]:
-//! only a non-successful barrier activates it. With `stop`, later calls become
-//! `omitted`; with `continue`, they stay planned. Parallel failures and
-//! precheck errors never activate it.
-//!
-//! # Plan as derived workflow state
+//! ## Plan as derived workflow state
 //!
 //! A [`BatchPlan`] is a pure derived value built by the workflow from the
 //! snapshot, the LLM call summaries, and the classification output. While the
@@ -48,13 +44,25 @@
 //! the same plan from the same recorded inputs and activity results; see
 //! `crate::agent::machine` for the state lifetimes.
 //!
+//! # How it works
+//!
+//! ## Block order
+//!
 //! ```text
 //! [safe A, safe B, unsafe C, workflow D, safe E]
 //!   -> Parallel[A, B] | Barrier[C] | Barrier[D] | Parallel[E]
 //! ```
 //!
-//! Precheck errors are attached to the surrounding parallel block instead of
-//! splitting it; they never execute a tool and are finalized as brief errors.
+//! ## Failure policy ownership
+//!
+//! The user configures [`ToolFailurePolicy`] on the platform or on an agent;
+//! an agent value replaces the platform value completely, and `continue` is
+//! the default when neither sets one. The catalog resolves that value once per
+//! agent into the run snapshot. This module receives the frozen policy in
+//! [`BatchPlan::new`] and applies it purely in [`BatchPlan::complete_block`]:
+//! only a non-successful barrier activates it. With `stop`, later calls become
+//! `omitted`; with `continue`, they stay planned. Parallel failures and
+//! precheck errors never activate it.
 
 #![expect(
   clippy::redundant_pub_crate,
@@ -125,7 +133,10 @@ pub(crate) struct BatchCall {
 )]
 #[cfg_attr(
   test,
-  expect(dead_code, reason = "test builds do not exercise every batch accessor")
+  expect(
+    dead_code,
+    reason = "test builds do not exercise every batch accessor"
+  )
 )]
 impl BatchCall {
   /// Builds the planner input of one call from frozen snapshot facts and the
@@ -237,7 +248,10 @@ pub(crate) enum CallPlanState {
 )]
 #[cfg_attr(
   test,
-  expect(dead_code, reason = "test builds do not exercise every plan accessor")
+  expect(
+    dead_code,
+    reason = "test builds do not exercise every plan accessor"
+  )
 )]
 impl CallPlanState {
   /// Returns whether the call is still ready to execute.
@@ -279,7 +293,10 @@ pub(crate) struct BatchBlock {
 )]
 #[cfg_attr(
   test,
-  expect(dead_code, reason = "test builds do not exercise every block accessor")
+  expect(
+    dead_code,
+    reason = "test builds do not exercise every block accessor"
+  )
 )]
 impl BatchBlock {
   /// Returns the block execution shape.

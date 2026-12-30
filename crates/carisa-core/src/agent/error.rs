@@ -1,9 +1,18 @@
-//! Errors raised while validating and building an agent platform.
+//! Errors raised while validating and building an agent platform, and while
+//! starting or reading an agent loop.
 //!
-//! Every failure carries the configuration `path` that produced it, so an
-//! operator can point at the offending JSON key without reading a backtrace.
-//! Secret values never appear in a message: a failure names the variable or
-//! file, never the credential read from it.
+//! [`PlatformError`] covers validation and configuration failures; every
+//! variant that can identify its origin carries the configuration `path` that
+//! produced it, so an operator can point at the offending JSON key without
+//! reading a backtrace. [`PlatformError::MissingEnv`] names the missing
+//! variable and [`PlatformError::SchemaVersion`] only the unsupported version.
+//! [`WorkflowError`] covers starting, running, and reading an agent loop and
+//! carries the agent identifier or the underlying cause where applicable.
+//!
+//! # Invariants
+//!
+//! - **Invariant: Secret values never appear in a message.** A failure names
+//!   the variable or file, never the credential read from it.
 
 use temporalio_client::errors::{WorkflowGetResultError, WorkflowStartError};
 use temporalio_sdk::workflows::WorkflowRegistrationError;

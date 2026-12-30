@@ -7,17 +7,9 @@
 //! the small decision, performs no non-idempotent external effect, and returns
 //! the complete result for the runtime to store.
 //!
-//! # Why workflow tools split decision and materialization
+//! # Behavior
 //!
-//! Returning a large result from deterministic logic to a separate write
-//! activity would place that payload in Event History. The contract therefore
-//! has three parts: an activity reads only a declared bounded projection of
-//! the stored arguments; the workflow runs `decide` on that typed view and
-//! produces a small typed decision; a materialization activity reads the full
-//! arguments from storage, builds and stores the complete result, and returns
-//! only a status. Letting the workflow compute the full result or letting a
-//! projection select arbitrary fields was rejected because both would widen
-//! the History bound.
+//! ## Control bridge
 //!
 //! This module holds the crate-private bridge that executes that split inside
 //! a Temporal workflow. It schedules only two control activities: one reads a
@@ -29,13 +21,17 @@
 //! violation becomes a brief semantic error result through the finalization
 //! activity rather than widening the History.
 //!
+//! ## Transport contract
+//!
 //! The same module owns the transport contract used by the workflow tool loop
 //! to schedule classification, tool execution, finalization, and workflow
 //! control activities. The production adapter maps Temporal activity errors
 //! to two brief categories ([`ToolActivityCallError`]); raw diagnostics stay
 //! in worker traces.
 //!
-//! # Block preparation and execution
+//! # How it works
+//!
+//! ## Block preparation and execution
 //!
 //! [`PreparedBlock::prepare`] turns one planned block into call identities,
 //! frozen tool metadata, and `ActivityOptions` from the run snapshot. No
@@ -52,6 +48,20 @@
 //! path. Only terminal statuses return to the workflow, which applies the
 //! frozen failure policy; arguments and complete results stay in storage and
 //! are read again by the next completion activity's history projection.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Workflow tools split decision and materialization.**
+//!   Returning a large result from deterministic logic to a separate write
+//!   activity would place that payload in Event History. The contract
+//!   therefore has three parts: an activity reads only a declared bounded
+//!   projection of the stored arguments; the workflow runs `decide` on that
+//!   typed view and produces a small typed decision; a materialization
+//!   activity reads the full arguments from storage, builds and stores the
+//!   complete result, and returns only a status. Letting the workflow compute
+//!   the full result or letting a projection select arbitrary fields was
+//!   rejected because both would widen the History bound. Affects: Event
+//!   History size and workflow tool contract.
 
 #![expect(
   clippy::redundant_pub_crate,

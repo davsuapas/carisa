@@ -2,6 +2,15 @@
 //!
 //! These errors describe parsing issues coming from markdown-based skills and
 //! lookups against the registry when a requested skill id is missing.
+//!
+//! # Behavior
+//!
+//! [`MarkdownSkillError`] covers invalid delimiters, YAML frontmatter parse
+//! failures, missing required fields, empty bodies, and builder failures
+//! while constructing a domain skill from markdown. Its variants carry the
+//! `id` and `title` context fields (`Option<String>`) when the frontmatter
+//! has been partially parsed. [`LoadSkillError`] reports a requested skill id
+//! that does not exist in the registry.
 
 use thiserror::Error;
 

@@ -1,15 +1,14 @@
 //! Generic activity tool executor and terminal-result finalization.
 //!
 //! The executor is independent of Temporal contexts: the Temporal adapter
-//! provides a [`ToolHeartbeat`] and converts [`ToolActivityError`] into a
-//! short stable application failure. Tests drive the same logic with an
-//! in-memory heartbeat and storage.
+//! provides a [`ToolHeartbeat`](crate::tools::activities::ToolHeartbeat) and
+//! converts [`ToolActivityError`] into a short stable application failure.
+//! Tests drive the same logic with an in-memory heartbeat and storage.
 //!
-//! # Decisions owned here
+//! # Behavior
 //!
-//! - A stored terminal result is returned before any work, so a Temporal
-//!   retry never runs the tool or writes a second start marker. The first
-//!   result append wins and a later writer reads that winner.
+//! ## Outcomes
+//!
 //! - A semantic outcome (`Success` or the tool's own `Error`) is stored
 //!   complete and only its status returns to the workflow.
 //! - Infrastructure failures cross as retryable short codes; a non-idempotent
@@ -18,6 +17,12 @@
 //!   omitted call into one brief terminal result with the same deterministic
 //!   result id and `append`, so the workflow never advances without a stored
 //!   outcome for every call.
+//!
+//! # Invariants
+//!
+//! - **Invariant: A stored terminal result is returned before any work.**
+//!   A Temporal retry never runs the tool or writes a second start marker.
+//!   The first result append wins and a later writer reads that winner.
 
 #![expect(
   unreachable_pub,

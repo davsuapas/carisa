@@ -1,27 +1,49 @@
-//! Serializable types that form a session log.
+//! Serializable types that form a session journal.
 //!
-//! A session log is the sequence of messages a completion model receives and
-//! produces. Each record stores a [`rig_core::completion::Message`] **exactly**
-//! as it was sent or produced, provider items included: those items are what
-//! let the same model replay a turn unchanged, which keeps signed reasoning
-//! valid and the provider's prefix cache warm. Stripping them would make rig
-//! rebuild the turn from its canonical fields, changing the request prefix.
+//! The module defines the values stored in a session journal: journal
+//! records, message entries, labels, and session metadata.
 //!
-//! [`LogMessage`] adds the identity a storage backend needs (a message ID, the
-//! owning agent and session, a timestamp) and an [`Etiqueta`] that marks the
-//! two records the session machinery writes on its own: the preamble and the
-//! condensation summary. Workflow activities supply monotonic ULIDs;
-//! convenience constructors remain available for non-workflow uses.
+//! # Concepts
+//!
+//! - **Concept: Session journal.** A session journal is the sequence of
+//!   messages a completion model receives and produces, plus internal tool
+//!   records stored in the same journal. Each message record stores a
+//!   [`rig_core::completion::Message`] **exactly** as it was sent or produced,
+//!   provider items included: those items are what let the same model replay
+//!   a turn unchanged, which keeps signed reasoning valid and the provider's
+//!   prefix cache warm. Stripping them would make rig rebuild the turn from
+//!   its canonical fields, changing the request prefix.
+//! - **Concept: Log message.** [`LogMessage`] adds the identity a storage
+//!   backend needs (a message ID, the owning agent and session, a timestamp)
+//!   and an [`Etiqueta`] that marks the two records the session machinery
+//!   writes on its own: the preamble and the condensation summary.
+//! - **Concept: Internal record.** Internal tool call records are stored in
+//!   the same journal as opaque [`LogRecord`] entries and are never returned
+//!   as provider messages. Everything else is part of the conversation.
+//!
+//! # Behavior
+//!
+//! ## Message identifiers
+//!
+//! Workflow activities supply monotonic ULIDs; convenience constructors
+//! remain available for non-workflow uses.
+//!
+//! ## Stored activity results
+//!
 //! Assistant records may also carry the serialized activity result so an
 //! activity retry can return the stored result without calling the model
 //! again.
-//! Internal tool call records are stored in the same journal as opaque
-//! [`LogRecord`] entries and are never returned as provider messages.
-//! Everything else is part of the conversation.
+//!
+//! ## Reading a session
 //!
 //! Reading a session returns journal records. The layer preparing a model
 //! request projects those records into messages, including any tool results,
 //! before rig validates and shapes them for the target model.
+//!
+//! # Limits
+//!
+//! Compatibility with stored messages is tied to the `rig-core` minor
+//! version; see [`RIG_CORE_VERSION`] and [`SessionMeta::rig_version`].
 
 use std::{
   sync::Arc,

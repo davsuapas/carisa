@@ -7,22 +7,30 @@
 //! a run snapshot and never reaches workflow code: only the worker resolves
 //! an instance, checking the canonical name and major fixed for the call.
 //!
+//! # Behavior
+//!
 //! Registration rejects duplicate canonical names and conflicting majors at
-//! construction time. There is no selection between majors or automatic
-//! version resolution; a compiled implementation has exactly one major.
+//! construction time.
 //!
-//! # Why descriptors and instances are separate
+//! # Limits
 //!
-//! The descriptor (name, version, kind, small metadata, and concurrency
-//! classifier) is safe to copy into a run snapshot and reason about in the
-//! deterministic workflow. The constructed instance holds clients and
-//! connections, exists only in the worker, and is shared through an `Arc`
-//! between every agent and skill that declares the tool. Keeping them apart
-//! lets the workflow plan and validate without serializing client state into
-//! Event History, and lets one construction serve every consumer instead of
-//! rebuilding a client per declaration. A combined registry/instance type
-//! was rejected because it would either leak Temporal-unsafe values into the
-//! workflow or force a new instance per agent.
+//! There is no selection between majors or automatic version resolution; a
+//! compiled implementation has exactly one major.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Descriptors and instances are separate.** The descriptor
+//!   (name, version, kind, small metadata, and concurrency classifier) is
+//!   safe to copy into a run snapshot and reason about in the deterministic
+//!   workflow. The constructed instance holds clients and connections, exists
+//!   only in the worker, and is shared through an `Arc` between every agent
+//!   and skill that declares the tool. Keeping them apart lets the workflow
+//!   plan and validate without serializing client state into Event History,
+//!   and lets one construction serve every consumer instead of rebuilding a
+//!   client per declaration. Rejected: a combined registry/instance type,
+//!   because it would either leak Temporal-unsafe values into the workflow or
+//!   force a new instance per agent. Affects: snapshots, workflow state, and
+//!   worker resolution.
 
 #![expect(
   clippy::redundant_pub_crate,

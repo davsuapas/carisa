@@ -3,9 +3,15 @@
 //! The workflow never reads tool arguments. For each valid, enabled activity
 //! call whose frozen snapshot class is dynamic, one classification activity
 //! reads the stored arguments, decodes the tool's typed `Args`, and runs the
-//! pure worker-side classifier. The activity returns only call identifiers
-//! and one of two concurrency classes or a brief failure category; arguments
-//! and intermediate values never cross the activity boundary.
+//! pure worker-side classifier.
+//!
+//! # Behavior
+//!
+//! ## Classification
+//!
+//! The activity returns only call identifiers and one of two concurrency
+//! classes or a brief failure category; arguments and intermediate values
+//! never cross the activity boundary.
 //!
 //! Calls in one batch are classified independently. A missing call, malformed
 //! arguments, or a classifier decode failure marks only that call as failed
@@ -13,6 +19,8 @@
 //! failure fails the activity so Temporal can retry it. Static activity tools
 //! and workflow tools are never classified by a worker classifier; such
 //! requests are rejected per call without evaluating any classifier.
+//!
+//! # How it works
 //!
 //! ```text
 //! ToolClassificationInput (message identity + call_id/name/version list)

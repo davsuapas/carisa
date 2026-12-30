@@ -6,14 +6,20 @@
 //! are the JSON keys, in `snake_case`, so the serialized form is the contract
 //! an operator edits.
 //!
-//! - [`Provider`] names a vendor selection through [`ProviderId`]
-//!   (`"openai"`, `"minimax/anthropic"`) and may override the dialect's
-//!   endpoint, headers, retries, and TLS settings.
-//! - [`Transport`] holds the settings every provider shares: timeouts,
-//!   proxy, default headers, and an optional caller identity for corporate
-//!   gateways.
-//! - [`Model`] binds a model identifier to a provider and carries the base
-//!   [`Generation`] that agents inherit from.
+//! # Concepts
+//!
+//! - **Concept: Provider.** [`Provider`] names a vendor selection through
+//!   [`ProviderId`] (`"openai"`, `"minimax/anthropic"`) and may override the
+//!   dialect's endpoint, headers, retries, and TLS settings.
+//! - **Concept: Transport.** [`Transport`] holds the settings every provider
+//!   shares: timeouts, proxy, default headers, and an optional caller
+//!   identity for corporate gateways.
+//! - **Concept: Model.** [`Model`] binds a model identifier to a provider and
+//!   carries the base [`Generation`] that agents inherit from.
+//!
+//! # Behavior
+//!
+//! ## JSON representation
 //!
 //! ```json
 //! {

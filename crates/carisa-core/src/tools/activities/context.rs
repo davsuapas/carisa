@@ -2,8 +2,12 @@
 //!
 //! This module adapts the per-call identity and Temporal heartbeat to tool
 //! execution, and owns idempotent journal writes shared by execution and
-//! workflow-tool materialization. Concrete activity adapters are in sibling
-//! modules; this module contains no Temporal SDK calls.
+//! workflow-tool materialization.
+//!
+//! # Invariants
+//!
+//! - **Invariant: Concrete activity adapters stay in sibling modules.** This
+//!   module contains no Temporal SDK calls.
 
 #![expect(
   clippy::redundant_pub_crate,

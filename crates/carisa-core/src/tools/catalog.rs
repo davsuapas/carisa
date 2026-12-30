@@ -6,6 +6,16 @@
 //! catalog. The catalog always announces every declared tool, enabled or not;
 //! enablement only decides whether a call may run.
 //!
+//! # Concepts
+//!
+//! - **Concept: Run snapshot.** An immutable per-run value holding names,
+//!   versions, small metadata, effective settings, effective failure policy,
+//!   and declarations.
+//!
+//! # Behavior
+//!
+//! ## Enablement
+//!
 //! Enablement follows the declaration origins and the skills attached to the
 //! agent, with no separate loaded-skills input:
 //!
@@ -14,24 +24,14 @@
 //! - a tool declared only by skills is enabled when at least one declaring
 //!   skill is already loaded at the start of the turn. Initially that means a
 //!   platform skill with `always_load` set; domain skills and other platform
-//!   skills remain unloaded until skill loading exists. Hints always enumerate
-//!   every skill that declares the tool.
+//!   skills remain unloaded until skill loading exists. For a skill-only
+//!   tool, hints enumerate every skill that declares it.
 //!
 //! The resolved enablement is frozen into the immutable run snapshot, so the
 //! workflow and state machine read only the snapshot and never the agent or a
 //! mutable skill manager.
 //!
-//! # Why enablement is derived instead of passed in
-//!
-//! Enablement is derived from the declarations attached to the agent and from
-//! the skills already loaded at the start of the turn, not from an external
-//! loaded-skills list. A caller-supplied list could drift from the configured
-//! skills and would make replay depend on two inputs; deriving it from the
-//! agent gives one source of truth. Initial load is limited to platform
-//! skills with `always_load`; domain skills and other platform skills stay
-//! unloaded until skill loading exists.
-//!
-//! # Validation and snapshot freezing
+//! ## Validation and snapshot freezing
 //!
 //! Every declaration from the platform, its agents, and all their skills is
 //! resolved against the compiled registry while the platform is built. A
@@ -46,10 +46,25 @@
 //! settings resolved through tool → agent → platform → default, effective
 //! failure policy, and declarations. It deliberately excludes descriptions and
 //! Rig schemas: the worker derives those from the binary after checking that
-//! its compiled versions match the snapshot exactly. Keeping large definitions
-//! out of the input avoids recording them in Event History on every workflow
-//! start. Workflow code and the state machine consult only the snapshot, never
-//! the mutable registry.
+//! its compiled versions match the snapshot exactly. Workflow code and the
+//! state machine consult only the snapshot, never the mutable registry.
+//!
+//! # Design decisions
+//!
+//! - **Decision: Enablement is derived instead of passed in.** Enablement is
+//!   derived from the declarations attached to the agent and from the skills
+//!   already loaded at the start of the turn, not from an external
+//!   loaded-skills list. Rejected: a caller-supplied loaded-skills list,
+//!   because it could drift from the configured skills and would make replay
+//!   depend on two inputs; deriving it from the agent gives one source of
+//!   truth. Initial load is limited to platform skills with `always_load`;
+//!   domain skills and other platform skills stay unloaded until skill loading
+//!   exists. Affects: enablement, skill hints, and replay.
+//! - **Decision: The run snapshot excludes descriptions and Rig schemas.**
+//!   Keeping large definitions out of the input avoids recording them in
+//!   Event History on every workflow start. Rejected: recording descriptions
+//!   and Rig schemas in the snapshot input. Affects: workflow input size and
+//!   worker resolution.
 
 #![expect(
   clippy::redundant_pub_crate,

@@ -1,13 +1,22 @@
 //! Temporal activity that publishes an already-decided workflow envelope.
 //!
 //! The workflow owns deterministic identity, replay-safe time, body
-//! serialization, and the resolved retry policy. This activity only applies
-//! the effective activity window and heartbeat against the worker's sink. It
-//! never computes an `event_id` or serializes the body, and any emission error
-//! becomes a non-retryable activity failure so Temporal does not extend the
-//! configured window. See [`crate::stream::Emitter`] for the emitter guide,
-//! including workflow context, effective-window, heartbeat, identifier, and
-//! error contracts.
+//! serialization, and the resolved retry policy.
+//!
+//! # Behavior
+//!
+//! This activity only applies the effective activity window and heartbeat
+//! against the worker's sink. It never computes an `event_id` or serializes
+//! the body, and any emission error becomes a non-retryable activity failure
+//! so Temporal does not extend the configured window. See
+//! [`crate::stream::Emitter`] for the emitter guide, including workflow
+//! context, effective-window, heartbeat, identifier, and error contracts.
+//!
+//! # Limits
+//!
+//! An invalid policy snapshot is rejected as a non-retryable activity failure
+//! with the `invalid_retry_policy` code. Failures logged by the activity carry
+//! correlation metadata and classification only, never the body.
 
 #![expect(
   unreachable_pub,

@@ -2,9 +2,14 @@
 //!
 //! Platform, agent, and skill builders store only tool names. When those
 //! declarations enter the catalog they are normalized into [`ToolDeclaration`]
-//! values that keep the origin for diagnostics and skill hints. Duplicates
-//! inside the same declaration are removed while the first occurrence keeps
-//! its position.
+//! values that keep the origin for diagnostics and skill hints.
+//!
+//! # Behavior
+//!
+//! Duplicates inside the same declaration are removed while the first
+//! occurrence keeps its position. Canonical-name validation happens when the
+//! value is built or validated; an invalid name reports its
+//! [`DeclarationOrigin`] (`platform`, `agent` or `skill` with the identifier).
 
 #![expect(
   clippy::redundant_pub_crate,

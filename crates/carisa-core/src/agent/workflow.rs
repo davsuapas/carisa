@@ -10,7 +10,9 @@
 //! configuration, and publish settings were computed once by
 //! [`AgentPlatform::run`] and are recorded in Event History.
 //!
-//! # Workflow emissions and system events
+//! # Behavior
+//!
+//! ## Workflow emissions and system events
 //!
 //! A workflow-decided complete message is built here as an immutable
 //! [`Envelope`](crate::stream::Envelope) with its replay-safe time, logical
@@ -26,13 +28,14 @@
 //! emission again. An `EmitError` becomes a non-retryable activity failure so
 //! Temporal does not extend the window. System-event failures are logged with
 //! correlation metadata and classification only, without the body, and the
-//! loop continues; no concrete system events are defined in this delivery.
+//! loop continues; no concrete system events are defined.
 //! See the emitter guide on [`Emitter`](crate::stream::Emitter) for
 //! configuration, the effective window, heartbeat behavior, deterministic
 //! identifiers, and errors; the workflow example there is compile-checked by
 //! the workflow tests.
 //!
-//! # History contract
+//!
+//! ## History contract
 //!
 //! The preamble activity stores the system message in its own partition. The
 //! completion activity reads the active conversation partition and projects
@@ -43,7 +46,8 @@
 //! workflow returns [`AgentLoopResult`], likewise carrying only the stored
 //! identifier.
 //!
-//! # Tool batches and barriers
+//!
+//! ## Tool batches and barriers
 //!
 //! Each completion turn with calls is one batch. The calls of a batch have
 //! fixed arguments: no call consumes another call's result; all results are
@@ -130,11 +134,13 @@
 //! workflow state. See [`crate::agent::machine`] for the exact fields and
 //! lifetimes.
 //!
-//! # Result resolution
+//!
+//! ## Result resolution
 //!
 //! [`StartedAgentLoop::result`] waits for the internal workflow result outside
 //! Temporal and outside any activity. When the loop stopped, it reads the
-//! stored assistant message from the platform's shared log storage and builds
+//! stored assistant message from the platform's shared session journal storage
+//! and builds
 //! the public [`AgentResult`] with the projected [`FinalMessage`] and without
 //! the internal identifier. A missing or unreadable message is reported as
 //! [`WorkflowError::FinalMessage`], never as an `AgentResult::Failed` and
@@ -142,6 +148,8 @@
 //! Event History.
 //!
 //! [`FinalMessage`]: crate::agent::FinalMessage
+//!
+//! ## Starting workflows
 //!
 //! The client can start one workflow per configured agent or select agent IDs
 //! explicitly. Every workflow receives a newly generated session ID, but the
@@ -156,6 +164,15 @@
 //! agent runtimes, and log storage are reconstructed on the worker instead.
 //! A start failure leaves any workflows already started running under
 //! Temporal's lifecycle management.
+//!
+//! # Limits
+//!
+//! ## System-event publishing
+//!
+//! No concrete system events are defined yet. The internal system-event hook
+//! that builds and publishes a workflow-decided envelope is only exercised by
+//! tests, so the configured publishing schedule and heartbeat are validated
+//! and carried in workflow input but no production transition uses them.
 
 #![expect(
   unreachable_pub,
